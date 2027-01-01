@@ -13,7 +13,7 @@ use std::process::{ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use windows::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, FreeLibrary, HANDLE, HMODULE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::DirectComposition::{IDCompositionDesktopDevice, IDCompositionRectangleClip, IDCompositionTarget, IDCompositionVisual2};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
@@ -105,6 +105,14 @@ pub struct Trimmer {
     screen: Option<Screen>,
 }
 
+struct Library(HMODULE);
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        let _ = unsafe { FreeLibrary(self.0) };
+    }
+}
+
 /// Shows the video of the other process over the window. The graphics card draws it, without a detour through memory.
 struct Screen {
     /// What it was made for.
@@ -113,6 +121,8 @@ struct Screen {
     visual: IDCompositionVisual2,
     clip: IDCompositionRectangleClip,
     target: IDCompositionTarget,
+    /// Dropped last, after all DirectComposition COM objects are released.
+    _library: Library,
 }
 
 impl Screen {
@@ -122,8 +132,8 @@ impl Screen {
             DuplicateHandle(HANDLE(process.as_raw_handle()), HANDLE(video as _), me, &mut own, 0, false, DUPLICATE_SAME_ACCESS)?;
             let make = || {
                 // Loaded only now, or it would be in the memory of the recorder all the time.
-                let library = LoadLibraryExW(w!("dcomp.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
-                let create = GetProcAddress(library, s!("DCompositionCreateDevice2")).ok_or_else(Error::from_thread)?;
+                let library = Library(LoadLibraryExW(w!("dcomp.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?);
+                let create = GetProcAddress(library.0, s!("DCompositionCreateDevice2")).ok_or_else(Error::from_thread)?;
                 let create: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT = std::mem::transmute(create);
                 let mut device = std::ptr::null_mut();
                 create(std::ptr::null_mut(), &IDCompositionDesktopDevice::IID, &mut device).ok()?;
@@ -133,7 +143,7 @@ impl Screen {
                 visual.SetContent(&device.CreateSurfaceFromHandle(own)?)?;
                 visual.SetClip(&clip)?;
                 target.SetRoot(&visual)?;
-                Ok(Screen { video, device, visual, clip, target })
+                Ok(Screen { video, device, visual, clip, target, _library: library })
             };
             let made = make();
             let _ = CloseHandle(own);
