@@ -1228,10 +1228,16 @@ impl Painter<'_> {
             let (text, rgb) = if typed.is_empty() { ("like 1440x1080".into(), DIM) } else { (format!("{typed}|"), WHITE) };
             return self.text(&text, [l, t, r - 8, b], PLAIN, rgb, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         }
-        let rgb = if usable { TEXT } else { DIM };
-        self.text(value, [l, t, r - 20, b], PLAIN, rgb, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        let hover = usable && self.hover(item);
+        let box_area = [l, t + 1, r, b - 1];
+        if hover {
+            self.round(box_area, 6, SELECTED, true);
+        }
+        self.round(box_area, 6, if !usable { LINE } else if hover { DIM } else { TRACK }, false);
+        let rgb = if !usable { DIM } else if hover { WHITE } else { TEXT };
+        self.text(value, [l + 10, t, r - 24, b], PLAIN, rgb, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         let y = (t + b) / 2;
-        self.lines(&[(r - 10, y - 1), (r - 6, y + 3), (r - 2, y - 1)], if !usable { TRACK } else if self.hover(item) { WHITE } else { DIM });
+        self.lines(&[(r - 16, y - 2), (r - 12, y + 2), (r - 8, y - 2)], if !usable { TRACK } else if hover { WHITE } else { DIM });
     }
 
     fn switch(&self, item: Item, name: &str, usable: bool, on: bool) {
@@ -2026,7 +2032,7 @@ impl Form {
         let [l, t, r, b] = self.layout().area(item).map(|n| n * self.dpi.get() / 96);
         let mut corner = POINT { x: l, y: t };
         let _ = unsafe { ClientToScreen(self.window, &mut corner) };
-        let under = RECT { left: corner.x, top: corner.y, right: corner.x + r - l, bottom: corner.y + b - t + 3 * self.dpi.get() / 96 };
+        let under = RECT { left: corner.x, top: corner.y, right: corner.x + r - l, bottom: corner.y + b - t };
         let mark = |id: &str| if id == current { "\u{2713}" } else { "" }.to_string();
         let entries: Vec<_> = all.iter().enumerate().map(|(n, (id, name))| (n + 1, name.clone(), mark(id))).collect();
         // Messages of this window go on meanwhile, so nothing may be borrowed here.
