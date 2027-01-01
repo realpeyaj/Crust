@@ -120,8 +120,10 @@ pub fn current() -> Option<Game> {
 
 unsafe fn covers_screen(window: HWND) -> bool {
     unsafe {
-        // A maximized app has a title bar. The desktop belongs to explorer, which is on the list.
-        if GetWindowLongW(window, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0 {
+        // A maximized app has a title bar, while borderless fullscreen games (such as GLFW/Minecraft)
+        // sometimes keep WS_CAPTION alongside WS_POPUP. The desktop belongs to explorer, which is on the list.
+        let style = GetWindowLongW(window, GWL_STYLE) as u32;
+        if style & WS_CAPTION.0 == WS_CAPTION.0 && style & WS_POPUP.0 == 0 {
             return false;
         }
         let (mut r, mut screen) = (RECT::default(), MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() });
