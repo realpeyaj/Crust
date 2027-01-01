@@ -106,7 +106,7 @@ fn tell(pipe: &mut (impl Read + Write), kind: u32, text: &str) -> Result<()> {
 }
 
 /// The number of a game and its picture at Discord.
-fn picture(file: &str, title: &str) -> Option<&'static str> {
+pub(crate) fn picture(file: &str, title: &str) -> Option<&'static str> {
     // Every game made with Java has the same file.
     let file = if file == "javaw" && title.starts_with("Minecraft") { "minecraft" } else { file };
     PICTURES.lines().find_map(|l| l.split_once('|').filter(|(f, _)| *f == file)).map(|(_, at)| at)

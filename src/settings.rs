@@ -876,16 +876,35 @@ impl GameBanner {
     }
 }
 
+/// Strips trailing version tokens like "Minecraft 1.21.4" -> "Minecraft" while preserving original casing.
+fn banner_display_name(name: &str) -> String {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let mut end = words.len();
+    while end > 1 {
+        let w = words[end - 1].trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']'));
+        let core = w.strip_prefix(['v', 'V']).unwrap_or(w);
+        let is_version = !core.is_empty()
+            && core.contains('.')
+            && core.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && core.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+        if is_version {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    words[..end].join(" ")
+}
+
 /// Normalizes a game title into a clean filename key (stripping trailing version numbers like "Minecraft 26.3").
 fn banner_key(name: &str) -> String {
-    let lower = name.trim().to_lowercase();
-    let trimmed = lower
-        .split_whitespace()
-        .take_while(|w| !w.chars().next().is_some_and(|c| c.is_ascii_digit()) || !w.contains('.'))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let base = if trimmed.is_empty() { lower } else { trimmed };
-    base.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(*c, ' ' | '-' | '_')).collect::<String>().trim().into()
+    banner_display_name(name)
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, ' ' | '-' | '_'))
+        .collect::<String>()
+        .trim()
+        .into()
 }
 
 fn banners_dir() -> PathBuf {
@@ -924,7 +943,7 @@ fn url_encode(text: &str) -> String {
 }
 
 /// Fetches an official game banner PNG or JPG once and caches it under `<app_folder>/banners/`.
-fn fetch_official_banner(name: &str) -> Option<PathBuf> {
+fn fetch_official_banner(name: &str, exe: Option<&str>) -> Option<PathBuf> {
     if let Some(existing) = cached_banner(name) {
         return Some(existing);
     }
@@ -932,24 +951,32 @@ fn fetch_official_banner(name: &str) -> Option<PathBuf> {
     if key.is_empty() {
         return None;
     }
+    let file = exe
+        .and_then(|p| Path::new(p).file_stem())
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let from_steam = || -> Option<Vec<u8>> {
+        let query = format!("https://store.steampowered.com/api/storesearch/?term={}&l=english&cc=US", url_encode(&key));
+        let json = update::download_small(&query).ok()?;
+        let body = String::from_utf8_lossy(&json);
+        let items = body.split_once("\"items\"").map(|(_, s)| s)?;
+        let id = items.split_once("\"id\":").and_then(|(_, s)| s.trim_start().split([',', '}']).next()?.trim().parse::<u64>().ok());
+        let header = id.and_then(|id| {
+            update::download_small(&format!("https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{id}/header.jpg")).ok()
+        });
+        header.or_else(|| update::long_field(items, "tiny_image").and_then(|u| update::download_small(&u).ok()))
+    };
+    let from_discord_list = || -> Option<Vec<u8>> {
+        let at = status::picture(&file, name)?;
+        update::download_small(&format!("https://cdn.discordapp.com/app-icons/{at}.png?size=512")).ok()
+    };
     let bytes = match key.as_str() {
         "valorant" => update::download_small("https://media.valorant-api.com/maps/dd3a1cd9-41b1-50ea-3bd6-a7bb3c5978bd/splash.png").ok(),
         k if k == "minecraft" || k.starts_with("minecraft ") => update::download_small(
             "https://www.minecraft.net/content/dam/minecraftnet/games/minecraft/key-art/Homepage_Discover-our-games_MC-Vanilla-KeyArt_864x864.jpg",
         )
         .ok(),
-        "roblox" => update::download_small("https://cdn.discordapp.com/app-icons/363445589247131668/f2b60e350a2097289b3b0b877495e55f.png?size=512").ok(),
-        _ => {
-            let query = format!("https://store.steampowered.com/api/storesearch/?term={}&l=english&cc=US", url_encode(&key));
-            let json = update::download_small(&query).ok()?;
-            let body = String::from_utf8_lossy(&json);
-            let items = body.split_once("\"items\"").map(|(_, s)| s)?;
-            let id = items.split_once("\"id\":").and_then(|(_, s)| s.trim_start().split([',', '}']).next()?.trim().parse::<u64>().ok());
-            let header = id.and_then(|id| {
-                update::download_small(&format!("https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{id}/header.jpg")).ok()
-            });
-            header.or_else(|| update::long_field(items, "tiny_image").and_then(|u| update::download_small(&u).ok()))
-        }
+        _ => from_steam().or_else(from_discord_list),
     }?;
     let ext = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         "png"
@@ -2027,14 +2054,14 @@ impl Painter<'_> {
             let (_, recording) = self.form.live_state.get();
             let active = self.form.active_game.borrow();
             let (label, label_rgb, game) = match (recording, active.as_ref()) {
-                (true, Some(g)) => ("Recording", ERROR, g.name.as_str()),
-                (true, None) => ("Recording", ERROR, "Desktop"),
-                (false, Some(g)) => ("Clipping", ACCENT, g.name.as_str()),
-                (false, None) => ("", DIM, ""),
+                (true, Some(g)) => ("Recording", ERROR, banner_display_name(&g.name)),
+                (true, None) => ("Recording", ERROR, "Desktop".into()),
+                (false, Some(g)) => ("Clipping", ACCENT, banner_display_name(&g.name)),
+                (false, None) => ("", DIM, String::new()),
             };
             let line = DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
             self.text(label, [20, 52, SIDE_WIDTH - 12, 69], SMALL, label_rgb, line);
-            self.text(game, [20, 68, SIDE_WIDTH - 12, 90], PLAIN, WHITE, line);
+            self.text(&game, [20, 68, SIDE_WIDTH - 12, 90], PLAIN, WHITE, line);
         }
         for (n, (name, _)) in PAGES.iter().enumerate() {
             let a @ [l, t, r, b] = self.at.area(Page(n));
@@ -2638,13 +2665,13 @@ impl Form {
         };
         if !same_game {
             let banner = found.map(|(hwnd, name, exe)| GameBanner::new(hwnd, name, exe, self.dpi.get()));
-            let need_fetch = banner.as_ref().filter(|b| b.art_path.is_none()).map(|b| b.name.clone());
+            let need_fetch = banner.as_ref().filter(|b| b.art_path.is_none()).map(|b| (b.name.clone(), b.exe.clone()));
             self.active_game.replace(banner);
-            if let Some(name) = need_fetch {
+            if let Some((name, exe)) = need_fetch {
                 let slot = self.fetched_banner.clone();
                 let window = self.window.0 as usize;
                 std::thread::spawn(move || {
-                    let path = fetch_official_banner(&name);
+                    let path = fetch_official_banner(&name, exe.as_deref());
                     *slot.lock().unwrap() = Some((name, path));
                     let _ = unsafe { InvalidateRect(Some(HWND(window as _)), None, false) };
                 });
@@ -3478,6 +3505,8 @@ mod tests {
 
     #[test]
     fn banner_keys_normalize_game_titles() {
+        assert_eq!(banner_display_name("Minecraft 1.21.4"), "Minecraft");
+        assert_eq!(banner_display_name("Counter-Strike 2"), "Counter-Strike 2");
         assert_eq!(banner_key("VALORANT"), "valorant");
         assert_eq!(banner_key("Minecraft 1.21.4"), "minecraft");
         assert_eq!(banner_key("Minecraft 26.3"), "minecraft");
