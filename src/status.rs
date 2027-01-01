@@ -6,7 +6,7 @@ use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The number of the app at discord.com/developers, which gives the status its name and icon. Empty turns all of this off.
-pub const APP: &str = "1588531568924688539";
+pub const APP: &str = "1588457809840840748";
 
 /// The file of every game that has a picture at Discord, and where that is. Discord gets it from there, Crust doesn't.
 const PICTURES: &str = include_str!("pictures.txt");
@@ -33,10 +33,11 @@ impl Status {
         std::thread::spawn(move || {
             let (mut pipe, mut shown, mut told) = (None, None, true);
             loop {
-                // Without Discord it is tried again later, and otherwise this only waits.
-                match news.recv_timeout(Duration::from_secs(if told { 3600 } else { 30 })) {
+                // Without Discord it is tried again later; while playing, refresh every 30s so Discord keeps it visible.
+                let wait = if told && shown.is_none() { 3600 } else { 30 };
+                match news.recv_timeout(Duration::from_secs(wait)) {
                     Ok(new) => (shown, told) = (new, false),
-                    Err(RecvTimeoutError::Timeout) if told => continue,
+                    Err(RecvTimeoutError::Timeout) if told && shown.is_none() => continue,
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
@@ -118,15 +119,37 @@ fn public_name(title: String, file: &str, chosen: bool) -> String {
     if chosen || picture(file, &title).is_some() { title } else { "A game".into() }
 }
 
+/// Strips trailing version tokens like "Minecraft 1.21.4" -> "Minecraft", while keeping titles like "Counter-Strike 2".
+fn clean_title(title: &str) -> String {
+    let words: Vec<&str> = title.split_whitespace().collect();
+    let mut end = words.len();
+    while end > 1 {
+        let w = words[end - 1].trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']'));
+        let core = w.strip_prefix(['v', 'V']).unwrap_or(w);
+        let is_version = !core.is_empty()
+            && core.contains('.')
+            && core.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && core.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+        if is_version {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    words[..end].join(" ")
+}
+
 fn activity(shown: &Shown) -> String {
     let what = shown.as_ref().map_or("null".into(), |(title, file, recording, since)| {
-        let (game, doing) = (plain(title), if *recording { "Recording right now" } else { "Catching every moment" });
+        let clean = clean_title(title);
+        let game = plain(&clean);
+        let details = plain(&format!("{} {clean}", if *recording { "recording" } else { "crusting" }));
         // Without a picture of the game Discord shows the logo of Crust in its place.
         let pictures = picture(file, title).map_or(String::new(), |at| {
             format!(r#","assets":{{"large_image":"https://cdn.discordapp.com/app-icons/{at}.png?size=256","large_text":"{game}","small_image":"{LOGO}","small_text":"Crust"}}"#)
         });
-        // With a 2 the list of members shows the game there, and not the name of this app.
-        format!(r#"{{"status_display_type":2,"details":"{game}","state":"{doing}","timestamps":{{"start":{since}}}{pictures}}}"#)
+        // With a 2 the list of members shows `details` ("crusting <Game>"), and not just the app name.
+        format!(r#"{{"status_display_type":2,"details":"{details}","state":"with Crust","timestamps":{{"start":{since}}}{pictures}}}"#)
     });
     format!(r#"{{"cmd":"SET_ACTIVITY","nonce":"1","args":{{"pid":{},"activity":{what}}}}}"#, std::process::id())
 }
@@ -213,7 +236,9 @@ mod tests {
     #[test]
     fn names_of_games_cannot_break_the_message() {
         let text = activity(&Some(("A \"B\" \\ C\n".into(), "x".into(), true, 5)));
-        assert!(text.contains(r#""details":"A \"B\" \\ C","state":"Recording right now","timestamps":{"start":5}}"#), "{text}");
+        assert!(text.contains(r#""details":"recording A \"B\" \\ C","state":"with Crust","timestamps":{"start":5}}"#), "{text}");
+        assert_eq!(clean_title("Minecraft 1.21.4"), "Minecraft");
+        assert_eq!(clean_title("Counter-Strike 2"), "Counter-Strike 2");
         assert!(activity(&None).ends_with(r#""activity":null}}"#));
         assert_eq!(plain("X"), "X ");
     }
