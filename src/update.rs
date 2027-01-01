@@ -23,10 +23,19 @@ pub struct Release {
 
 /// Windows' own curl does the downloading, so no network code is loaded while playing.
 fn download(address: &str) -> Result<Vec<u8>, String> {
+    download_limit(address, "120", "50000000")
+}
+
+/// Small HTTPS download with a short timeout, used on-demand for caching official game banners.
+pub(crate) fn download_small(address: &str) -> Result<Vec<u8>, String> {
+    download_limit(address, "8", "8000000")
+}
+
+fn download_limit(address: &str, max_time: &str, max_size: &str) -> Result<Vec<u8>, String> {
     let windows = std::env::var_os("SystemRoot").map_or_else(|| "C:\\Windows".into(), PathBuf::from);
     let result = Command::new(windows.join("System32\\curl.exe"))
         .args(["--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--user-agent", "Crust"])
-        .args(["--connect-timeout", "10", "--max-time", "120", "--max-filesize", "50000000", address])
+        .args(["--connect-timeout", "5", "--max-time", max_time, "--max-filesize", max_size, address])
         .creation_flags(CREATE_NO_WINDOW.0)
         .output()
         .map_err(|e| e.to_string())?;
@@ -40,7 +49,7 @@ fn field<'a>(json: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// The whole text with this name, with its quotes and line ends as they were written.
-fn long_field(json: &str, name: &str) -> Option<String> {
+pub(crate) fn long_field(json: &str, name: &str) -> Option<String> {
     let after = &json[json.find(&format!("\"{name}\""))? + name.len() + 2..];
     let mut rest = after.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?.chars();
     let mut text = String::new();

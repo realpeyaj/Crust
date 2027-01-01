@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::GdiPlus::{
-    DashCapFlat, CombineModeReplace, FillModeAlternate, GdipSetClipRectI, GdipAddPathArc, GdipClosePathFigure, GdipCreateBitmapFromHBITMAP, GdipCreateTexture, GdipDisposeImage, GdipTranslateTextureTransform, GpPath, MatrixOrderPrepend, WrapModeClamp, GdipCreateFromHDC, GdipCreateLineBrush, GdipCreatePath, GdipCreatePen1,
+    DashCapFlat, CombineModeReplace, FillModeAlternate, GdipSetClipRectI, GdipAddPathArc, GdipClosePathFigure, GdipCreateBitmapFromFile, GdipCreateBitmapFromHBITMAP, GdipCreateBitmapFromScan0, GdipCreateTexture, GdipDisposeImage, GdipDrawImageRectRectI, GdipFillRectangle, GdipGetImageGraphicsContext, GdipGetImageHeight, GdipGetImageWidth, GdipTranslateTextureTransform, GpPath, MatrixOrderPrepend, WrapModeClamp, GdipCreateFromHDC, GdipCreateLineBrush, GdipCreatePath, GdipCreatePen1,
     GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen, GdipDrawBezier, GdipDrawEllipse, GdipDrawLine, GdipDrawLines, GdipDrawPolygon,
     GdipDrawPath, GdipFillEllipse, GdipFillPath, GdipFillPolygon, GdipSetInterpolationMode, GdipSetPenLineCap197819, GdipSetPenLineJoin, GdipSetSmoothingMode, GdiplusShutdown, GdiplusStartup,
     GdiplusStartupInput, GpGraphics, InterpolationModeHighQualityBicubic, InterpolationModeNearestNeighbor, LineCapRound, LineJoinRound, PointF, SmoothingModeAntiAlias, UnitPixel,
@@ -40,6 +40,8 @@ pub const WM_TRIMMED: u32 = WM_APP + 1;
 pub const WM_PLAYS: u32 = WM_APP + 8;
 /// The timer that looks whether other recorders closed.
 const CLOSED: usize = 2;
+/// The timer that refreshes the sidebar live game banner while Settings is open.
+const LIVE: usize = 3;
 
 // Colours as 0xRRGGBB.
 const BACK: u32 = 0x111113;
@@ -69,6 +71,9 @@ const MIN: (i32, i32) = (580, 684);
 const HEADER_HEIGHT: i32 = 56;
 const SIDE_WIDTH: i32 = 168;
 const LEFT: i32 = 192;
+/// Height of the sidebar game banner behind the Crust logo, and how far sidebar items shift down when it is shown.
+const BANNER_H: i32 = 104;
+const BANNER_SHIFT: i32 = 44;
 /// Free space at the right side.
 const MARGIN: i32 = 20;
 /// Free space between the edge of a group and its rows.
@@ -333,6 +338,8 @@ struct Layout {
     footer: bool,
     /// Whether it is the page with screenshots, whose name is longer.
     shots: bool,
+    /// Whether the sidebar game banner is active behind the Crust logo (shifts nav items down).
+    banner: bool,
     /// Where the ends of the clip that is being trimmed are, from 0 to 1.
     cut: (f32, f32),
 }
@@ -382,7 +389,11 @@ impl Layout {
         }
         let [l, t, r, b] = ITEMS.iter().find(|(i, ..)| *i == item).unwrap().2;
         match item {
-            Page(_) | Source => [l, t, r, b],
+            Page(_) => {
+                let shift = if self.banner { BANNER_SHIFT } else { 0 };
+                [l, t + shift, r, b + shift]
+            }
+            Source => [l, t, r, b],
             Games if self.shots => [l + 58, t, r + dx, b],
             Save | Cancel => [l + dx, t + dy, r + dx, b + dy],
             // These get wider.
@@ -830,6 +841,317 @@ fn make_fonts(dpi: i32) -> [HFONT; 5] {
     })
 }
 
+/// Cached official game banner artwork and accent fallback behind the Crust logo while Settings is open.
+struct GameBanner {
+    name: String,
+    exe: Option<String>,
+    accent: u32,
+    art_path: Option<PathBuf>,
+    bitmap: Option<(i32, Picture)>,
+}
+
+impl GameBanner {
+    fn new(window: HWND, name: String, exe: Option<String>, dpi: i32) -> Self {
+        let icon = load_window_icon(window).or_else(|| exe.as_deref().and_then(load_exe_icon));
+        let accent = icon.and_then(icon_accent).unwrap_or(ACCENT);
+        if let Some(icon) = icon {
+            let _ = unsafe { DestroyIcon(icon) };
+        }
+        let art_path = cached_banner(&name);
+        let bitmap = art_path.as_deref().and_then(|p| render_faded_banner(p, dpi)).map(|pic| (dpi, pic));
+        GameBanner { name, exe, accent, art_path, bitmap }
+    }
+
+    fn set_art(&mut self, path: PathBuf, dpi: i32) {
+        self.bitmap = render_faded_banner(&path, dpi).map(|pic| (dpi, pic));
+        self.art_path = Some(path);
+    }
+
+    fn ensure_dpi(&mut self, dpi: i32) {
+        if let Some(path) = self.art_path.as_deref()
+            && self.bitmap.as_ref().is_none_or(|(d, _)| *d != dpi)
+        {
+            self.bitmap = render_faded_banner(path, dpi).map(|pic| (dpi, pic));
+        }
+    }
+}
+
+/// Normalizes a game title into a clean filename key (stripping trailing version numbers like "Minecraft 26.3").
+fn banner_key(name: &str) -> String {
+    let lower = name.trim().to_lowercase();
+    let trimmed = lower
+        .split_whitespace()
+        .take_while(|w| !w.chars().next().is_some_and(|c| c.is_ascii_digit()) || !w.contains('.'))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let base = if trimmed.is_empty() { lower } else { trimmed };
+    base.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(*c, ' ' | '-' | '_')).collect::<String>().trim().into()
+}
+
+fn banners_dir() -> PathBuf {
+    crate::app_folder().join("banners")
+}
+
+/// Checks local `<app_folder>/banners/` for an existing official or user-provided PNG or JPG banner.
+fn cached_banner(name: &str) -> Option<PathBuf> {
+    let dir = banners_dir();
+    let exact: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(*c, ' ' | '-' | '_' | '.')).collect();
+    let key = banner_key(name);
+    for stem in [exact.trim(), key.as_str()] {
+        if stem.is_empty() {
+            continue;
+        }
+        for ext in ["png", "jpg", "jpeg"] {
+            let p = dir.join(format!("{stem}.{ext}"));
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn url_encode(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Fetches an official game banner PNG or JPG once and caches it under `<app_folder>/banners/`.
+fn fetch_official_banner(name: &str) -> Option<PathBuf> {
+    if let Some(existing) = cached_banner(name) {
+        return Some(existing);
+    }
+    let key = banner_key(name);
+    if key.is_empty() {
+        return None;
+    }
+    let bytes = match key.as_str() {
+        "valorant" => update::download_small("https://media.valorant-api.com/maps/dd3a1cd9-41b1-50ea-3bd6-a7bb3c5978bd/splash.png").ok(),
+        k if k == "minecraft" || k.starts_with("minecraft ") => update::download_small(
+            "https://www.minecraft.net/content/dam/minecraftnet/games/minecraft/key-art/Homepage_Discover-our-games_MC-Vanilla-KeyArt_864x864.jpg",
+        )
+        .ok(),
+        "roblox" => update::download_small("https://cdn.discordapp.com/app-icons/363445589247131668/f2b60e350a2097289b3b0b877495e55f.png?size=512").ok(),
+        _ => {
+            let query = format!("https://store.steampowered.com/api/storesearch/?term={}&l=english&cc=US", url_encode(&key));
+            let json = update::download_small(&query).ok()?;
+            let body = String::from_utf8_lossy(&json);
+            let items = body.split_once("\"items\"").map(|(_, s)| s)?;
+            let id = items.split_once("\"id\":").and_then(|(_, s)| s.trim_start().split([',', '}']).next()?.trim().parse::<u64>().ok());
+            let header = id.and_then(|id| {
+                update::download_small(&format!("https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{id}/header.jpg")).ok()
+            });
+            header.or_else(|| update::long_field(items, "tiny_image").and_then(|u| update::download_small(&u).ok()))
+        }
+    }?;
+    let ext = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "jpg"
+    } else {
+        return None;
+    };
+    let dir = banners_dir();
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("{key}.{ext}"));
+    std::fs::write(&path, bytes).ok()?;
+    Some(path)
+}
+
+/// Decodes an official banner PNG/JPG, center-crops it to the sidebar hero box, and smoothly fades it into `SIDE`.
+fn render_faded_banner(path: &Path, dpi: i32) -> Option<Picture> {
+    let w = ((SIDE_WIDTH - 1) * dpi / 96).max(1);
+    let h = (BANNER_H * dpi / 96).max(1);
+    unsafe {
+        let mut src = std::ptr::null_mut();
+        if GdipCreateBitmapFromFile(&HSTRING::from(path), &mut src).0 != 0 || src.is_null() {
+            return None;
+        }
+        let (mut sw, mut sh) = (0u32, 0u32);
+        let _ = GdipGetImageWidth(src as _, &mut sw);
+        let _ = GdipGetImageHeight(src as _, &mut sh);
+        if sw == 0 || sh == 0 {
+            GdipDisposeImage(src as _);
+            return None;
+        }
+
+        let dc = CreateCompatibleDC(None);
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut raw = std::ptr::null_mut();
+        let Ok(bitmap) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut raw, None, 0) else {
+            let _ = DeleteDC(dc);
+            GdipDisposeImage(src as _);
+            return None;
+        };
+
+        const PREMULTIPLIED: i32 = 0xE200B;
+        let (mut dst_img, mut gfx) = (std::ptr::null_mut(), std::ptr::null_mut());
+        GdipCreateBitmapFromScan0(w, h, w * 4, PREMULTIPLIED, Some(raw as _), &mut dst_img);
+        GdipGetImageGraphicsContext(dst_img as _, &mut gfx);
+        GdipSetInterpolationMode(gfx, InterpolationModeHighQualityBicubic);
+        let scale = (w as f32 / sw as f32).max(h as f32 / sh as f32);
+        let crop_w = ((w as f32 / scale).round() as i32).clamp(1, sw as i32);
+        let crop_h = ((h as f32 / scale).round() as i32).clamp(1, sh as i32);
+        let crop_x = (sw as i32 - crop_w) / 2;
+        let crop_y = (sh as i32 - crop_h) / 2;
+        let _ = GdipDrawImageRectRectI(gfx, src as _, 0, 0, w, h, crop_x, crop_y, crop_w, crop_h, UnitPixel, std::ptr::null(), 0, std::ptr::null_mut());
+        GdipDeleteGraphics(gfx);
+        GdipDisposeImage(dst_img as _);
+        GdipDisposeImage(src as _);
+        let _ = DeleteDC(dc);
+
+        let pixels = std::slice::from_raw_parts_mut(raw as *mut u32, (w * h) as usize);
+        let (sr, sg, sb) = (((SIDE >> 16) & 0xFF) as f32, ((SIDE >> 8) & 0xFF) as f32, (SIDE & 0xFF) as f32);
+        for y in 0..h as usize {
+            let t = y as f32 / (h.max(2) - 1) as f32;
+            let fade = if t < 0.25 {
+                0.42 + (t / 0.25) * 0.14
+            } else {
+                let u = ((t - 0.25) / 0.75).clamp(0.0, 1.0);
+                let ease = 1.0 - u * u * (3.0 - 2.0 * u);
+                0.56 * ease
+            };
+            let inv = 1.0 - fade;
+            let row = &mut pixels[y * w as usize..(y + 1) * w as usize];
+            for px in row {
+                let r = ((*px >> 16) & 0xFF) as f32 * fade + sr * inv;
+                let g = ((*px >> 8) & 0xFF) as f32 * fade + sg * inv;
+                let b = (*px & 0xFF) as f32 * fade + sb * inv;
+                *px = 0xFF000000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+            }
+        }
+        Some(Picture(bitmap))
+    }
+}
+
+fn load_window_icon(window: HWND) -> Option<HICON> {
+    if window.is_invalid() {
+        return None;
+    }
+    unsafe {
+        let mut raw = 0usize;
+        for kind in [ICON_BIG as usize, ICON_SMALL2 as usize, ICON_SMALL as usize] {
+            if SendMessageTimeoutW(window, WM_GETICON, WPARAM(kind), LPARAM(0), SMTO_ABORTIFHUNG, 50, Some(&mut raw)).0 != 0
+                && raw != 0
+                && let Ok(copy) = CopyIcon(HICON(raw as _))
+            {
+                return Some(copy);
+            }
+        }
+        for idx in [GCLP_HICON, GCLP_HICONSM] {
+            let h = GetClassLongPtrW(window, idx);
+            if h != 0
+                && let Ok(copy) = CopyIcon(HICON(h as _))
+            {
+                return Some(copy);
+            }
+        }
+    }
+    None
+}
+
+fn load_exe_icon(path: &str) -> Option<HICON> {
+    unsafe {
+        let mut info = SHFILEINFOW::default();
+        let res = SHGetFileInfoW(
+            &HSTRING::from(path),
+            windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
+            Some(&mut info),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        );
+        (res != 0 && !info.hIcon.is_invalid()).then_some(info.hIcon)
+    }
+}
+
+fn icon_accent(icon: HICON) -> Option<u32> {
+    unsafe {
+        let mut info = ICONINFO::default();
+        GetIconInfo(icon, &mut info).ok()?;
+        let (mask, color) = (info.hbmMask, info.hbmColor);
+        let result = (!color.is_invalid()).then(|| {
+            let mut bmp = BITMAP::default();
+            if GetObjectW(color.into(), size_of::<BITMAP>() as i32, Some(&mut bmp as *mut _ as _)) == 0
+                || bmp.bmWidth <= 0
+                || bmp.bmHeight <= 0
+            {
+                return None;
+            }
+            let count = (bmp.bmWidth * bmp.bmHeight) as usize;
+            let mut pixels = vec![0u32; count];
+            let mut bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: bmp.bmWidth,
+                    biHeight: -bmp.bmHeight,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let dc = GetDC(None);
+            let rows = GetDIBits(dc, color, 0, bmp.bmHeight as u32, Some(pixels.as_mut_ptr() as _), &mut bi, DIB_RGB_COLORS);
+            ReleaseDC(None, dc);
+            if rows != bmp.bmHeight {
+                return None;
+            }
+            let (mut sr, mut sg, mut sb, mut sw) = (0u64, 0u64, 0u64, 0u64);
+            for p in pixels {
+                let (a, r, g, b) = ((p >> 24) & 0xFF, (p >> 16) & 0xFF, (p >> 8) & 0xFF, p & 0xFF);
+                if a < 128 {
+                    continue;
+                }
+                let max = r.max(g).max(b);
+                let min = r.min(g).min(b);
+                let sat = max - min;
+                if max < 40 || sat < 28 {
+                    continue;
+                }
+                let w = sat as u64;
+                sr += r as u64 * w;
+                sg += g as u64 * w;
+                sb += b as u64 * w;
+                sw += w;
+            }
+            (sw > 0).then(|| ((sr / sw) as u32) << 16 | ((sg / sw) as u32) << 8 | ((sb / sw) as u32))
+        });
+        if !mask.is_invalid() {
+            let _ = DeleteObject(mask.into());
+        }
+        if !color.is_invalid() {
+            let _ = DeleteObject(color.into());
+        }
+        result.flatten()
+    }
+}
+
+fn blend_rgb(base: u32, tint: u32, pct: u32) -> u32 {
+    let mix = |shift: u32| {
+        let a = (base >> shift) & 0xFF;
+        let b = (tint >> shift) & 0xFF;
+        ((a * (100 - pct) + b * pct) / 100).min(255)
+    };
+    mix(16) << 16 | mix(8) << 8 | mix(0)
+}
+
 /// How far closing other recorders is.
 #[derive(Clone, Copy, PartialEq, Default)]
 enum Closing {
@@ -899,6 +1221,11 @@ struct Form {
     copies: RefCell<Vec<bool>>,
     others: RefCell<Others>,
     closing: Cell<Closing>,
+    /// Live clipping state shown in the sidebar banner behind the Crust logo while Settings is open.
+    live_state: Cell<(bool, bool)>,
+    active_game: RefCell<Option<GameBanner>>,
+    /// Background-fetched official banner path `(game_name, path)` ready to load on the UI thread.
+    fetched_banner: Arc<Mutex<Option<(String, Option<PathBuf>)>>>,
     /// Changed by the thread that downloads, with what went wrong.
     news: Arc<Mutex<(News, String)>>,
     on_active: Box<dyn Fn(bool)>,
@@ -1006,13 +1333,18 @@ pub fn open(
             copies: RefCell::new(Vec::new()),
             others: RefCell::default(),
             closing: Cell::default(),
+            live_state: Cell::new((false, false)),
+            active_game: RefCell::new(None),
+            fetched_banner: Arc::new(Mutex::new(None)),
             news: Arc::new(Mutex::new((News::Unknown, String::new()))),
             on_active: Box::new(on_active),
             on_done: Box::new(on_done),
         })));
         if let Some(f) = form() {
             f.look_for_monitors();
+            f.refresh_live();
         }
+        let _ = SetTimer(Some(window), LIVE, 1500, None);
         let _ = ShowWindow(window, SW_SHOW);
         let _ = SetForegroundWindow(window);
     }
@@ -1686,8 +2018,24 @@ impl Painter<'_> {
 
     fn sidebar(&self) {
         self.fill([0, 0, SIDE_WIDTH, self.at.height + 1], SIDE);
+        if self.at.banner {
+            self.sidebar_banner();
+        }
         self.fill([SIDE_WIDTH - 1, 0, SIDE_WIDTH, self.at.height + 1], LINE);
         self.title();
+        if self.at.banner {
+            let (_, recording) = self.form.live_state.get();
+            let active = self.form.active_game.borrow();
+            let (label, label_rgb, game) = match (recording, active.as_ref()) {
+                (true, Some(g)) => ("Recording", ERROR, g.name.as_str()),
+                (true, None) => ("Recording", ERROR, "Desktop"),
+                (false, Some(g)) => ("Clipping", ACCENT, g.name.as_str()),
+                (false, None) => ("", DIM, ""),
+            };
+            let line = DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
+            self.text(label, [20, 52, SIDE_WIDTH - 12, 69], SMALL, label_rgb, line);
+            self.text(game, [20, 68, SIDE_WIDTH - 12, 90], PLAIN, WHITE, line);
+        }
         for (n, (name, _)) in PAGES.iter().enumerate() {
             let a @ [l, t, r, b] = self.at.area(Page(n));
             let open = self.form.page.get() == n;
@@ -1698,6 +2046,39 @@ impl Painter<'_> {
             let rgb = if open || self.hover(Page(n)) { WHITE } else { DIM };
             self.icon(n, l + 14, t + 8, rgb);
             self.text(name, [l + 45, t, r, b], PLAIN, rgb, DT_VCENTER | DT_SINGLELINE);
+        }
+    }
+
+    /// Faded official game banner backdrop drawn behind the Crust logo in the top of the sidebar.
+    fn sidebar_banner(&self) {
+        let dpi = self.form.dpi.get();
+        let (_, recording) = self.form.live_state.get();
+        if let Some(g) = self.form.active_game.borrow_mut().as_mut() {
+            g.ensure_dpi(dpi);
+            if let Some((_, pic)) = &g.bitmap {
+                let (w, h) = (self.px(SIDE_WIDTH - 1), self.px(BANNER_H));
+                unsafe {
+                    let from = CreateCompatibleDC(Some(self.dc));
+                    let old = SelectObject(from, pic.0.into());
+                    let _ = BitBlt(self.dc, 0, 0, w, h, Some(from), 0, 0, SRCCOPY);
+                    SelectObject(from, old);
+                    let _ = DeleteDC(from);
+                }
+                return;
+            }
+        }
+        let accent = if recording {
+            0xE53935
+        } else {
+            self.form.active_game.borrow().as_ref().map_or(ACCENT, |g| g.accent)
+        };
+        let top_color = blend_rgb(SIDE, accent, 38);
+        let [from, to] = [PointF { X: 0.0, Y: -1.0 }, PointF { X: 0.0, Y: self.px(BANNER_H) as f32 + 1.0 }];
+        unsafe {
+            let mut brush = std::ptr::null_mut();
+            GdipCreateLineBrush(&from, &to, 0xFF000000 | top_color, 0xFF000000 | SIDE, WrapModeTileFlipXY, &mut brush);
+            GdipFillRectangle(self.graphics, brush as _, 0.0, 0.0, self.px(SIDE_WIDTH - 1) as f32, self.px(BANNER_H) as f32);
+            GdipDeleteBrush(brush as _);
         }
     }
 
@@ -1903,11 +2284,13 @@ impl Form {
         let unscaled = |n: i32| (n * 96 + self.dpi.get() - 1) / self.dpi.get();
         let (width, height) = self.size.get();
         let footer = self.changed() || !self.error.borrow().is_empty() || self.chosen.borrow().is_some();
+        let (on, recording) = self.live_state.get();
+        let banner = on && (recording || self.active_game.borrow().is_some());
         let cut = self.trim.borrow().as_ref().map_or((0.0, 1.0), |t| {
             let v = t.view.lock().unwrap();
             if v.length == 0 { (0.0, 1.0) } else { (v.start as f32 / v.length as f32, v.stop as f32 / v.length as f32) }
         });
-        Layout { width: unscaled(width), height: unscaled(height), scroll: self.scroll.get(), footer, shots: self.page.get() == SCREENSHOTS, cut }
+        Layout { width: unscaled(width), height: unscaled(height), scroll: self.scroll.get(), footer, shots: self.page.get() == SCREENSHOTS, banner, cut }
     }
 
     /// Whether there is something to save.
@@ -2240,6 +2623,44 @@ impl Form {
         }
     }
 
+    /// Updates the live clipping banner state. Returns true only when something changed.
+    fn refresh_live(&self) -> bool {
+        let mut changed = false;
+        let state = (crate::IS_ON.load(Ordering::Relaxed), crate::IS_RECORDING.load(Ordering::Relaxed));
+        if self.live_state.replace(state) != state {
+            changed = true;
+        }
+        let found = if state.0 { crate::game::active() } else { None };
+        let same_game = match (self.active_game.borrow().as_ref(), found.as_ref()) {
+            (Some(old), Some((_, name, exe))) => old.name == *name && old.exe == *exe,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_game {
+            let banner = found.map(|(hwnd, name, exe)| GameBanner::new(hwnd, name, exe, self.dpi.get()));
+            let need_fetch = banner.as_ref().filter(|b| b.art_path.is_none()).map(|b| b.name.clone());
+            self.active_game.replace(banner);
+            if let Some(name) = need_fetch {
+                let slot = self.fetched_banner.clone();
+                let window = self.window.0 as usize;
+                std::thread::spawn(move || {
+                    let path = fetch_official_banner(&name);
+                    *slot.lock().unwrap() = Some((name, path));
+                    let _ = unsafe { InvalidateRect(Some(HWND(window as _)), None, false) };
+                });
+            }
+            changed = true;
+        }
+        if let Some((name, Some(path))) = self.fetched_banner.lock().unwrap().take()
+            && let Some(g) = self.active_game.borrow_mut().as_mut()
+            && g.name == name
+        {
+            g.set_art(path, self.dpi.get());
+            changed = true;
+        }
+        changed
+    }
+
     fn redraw(&self) {
         let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
     }
@@ -2261,6 +2682,12 @@ impl Form {
     }
 
     fn paint(&self) {
+        if let Some((name, Some(path))) = self.fetched_banner.lock().unwrap().take()
+            && let Some(g) = self.active_game.borrow_mut().as_mut()
+            && g.name == name
+        {
+            g.set_art(path, self.dpi.get());
+        }
         unsafe {
             let mut paint = PAINTSTRUCT::default();
             let screen = BeginPaint(self.window, &mut paint);
@@ -2315,23 +2742,31 @@ impl Form {
         }
     }
 
-    /// Where pictures of clips are in pixels, with the rows that are visible. Their dark parts must not let the blur through.
+    /// Where pictures of clips (and the sidebar game banner) are in pixels, with the rows that are visible.
+    /// Their dark parts must not let the blur through.
     fn picture_areas(&self) -> Vec<(std::ops::Range<i32>, RECT)> {
-        if !self.gallery() {
-            return Vec::new();
-        }
         let at = self.layout();
         let px = |n: i32| n * self.dpi.get() / 96;
+        let mut out = Vec::new();
+        if at.banner && self.active_game.borrow().as_ref().is_some_and(|g| g.bitmap.is_some()) {
+            let r = RECT { left: 0, top: 0, right: px(SIDE_WIDTH - 1), bottom: px(BANNER_H - 12) };
+            out.push((r.top..r.bottom, r));
+        }
+        if !self.gallery() {
+            return out;
+        }
         if self.trim.borrow().is_some() {
             let [l, t, r, b] = at.trim_box().map(px);
-            return vec![(t..b, RECT { left: l, top: t, right: r, bottom: b })];
+            out.push((t..b, RECT { left: l, top: t, right: r, bottom: b }));
+            return out;
         }
         let cards = (0..self.clips.borrow().len()).map(|n| at.card(n));
         let areas = cards.map(|[l, t, r, b]| {
             let bottom = b - CAPTION;
             (px(t.max(HEADER_HEIGHT))..px(bottom.min(at.bottom())), RECT { left: px(l), top: px(t), right: px(r), bottom: px(bottom) })
         });
-        areas.filter(|a| !a.0.is_empty()).collect()
+        out.extend(areas.filter(|a| !a.0.is_empty()));
+        out
     }
 
     /// Mouse position in unscaled units.
@@ -2885,6 +3320,11 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
             f.hover.set(None);
             f.scroll_to(f.scroll.get() - (wparam.0 >> 16) as i16 as i32 * 80 / 120);
         }
+        WM_TIMER if wparam.0 == LIVE => {
+            if f.refresh_live() {
+                f.redraw();
+            }
+        }
         WM_TIMER if wparam.0 == CLOSED => {
             let _ = unsafe { KillTimer(Some(window), CLOSED) };
             f.others_closed();
@@ -2906,6 +3346,9 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
         WM_ACTIVATE => {
             let active = wparam.0 & 0xFFFF != 0;
             (f.on_active)(active);
+            if active && f.refresh_live() {
+                f.redraw();
+            }
             // Something may have been plugged in meanwhile.
             if active && f.page.get() == RECORDING {
                 f.look_for_monitors();
@@ -3016,7 +3459,7 @@ mod tests {
     #[test]
     fn every_setting_is_explained_at_its_own_name() {
         for (width, height) in [MIN, (WIDTH, HEIGHT), (1400, 900)] {
-            let at = Layout { width, height, scroll: 0, footer: false, shots: false, cut: (0.0, 1.0) };
+            let at = Layout { width, height, scroll: 0, footer: false, shots: false, banner: false, cut: (0.0, 1.0) };
             for page in [RECORDING, SOUND, HOTKEYS, APP, HELP] {
                 let items: Vec<_> = ITEMS.iter().filter(|(i, p, _)| *p == page && !matches!(i, Update | Monitor)).map(|i| i.0).collect();
                 let areas: Vec<_> = items.iter().flat_map(|i| [at.name_area(*i), at.area(*i)]).collect();
@@ -3031,7 +3474,15 @@ mod tests {
         }
     }
 
-    const NORMAL: Layout = Layout { width: WIDTH, height: HEIGHT, scroll: 0, footer: true, shots: false, cut: (0.0, 1.0) };
+    const NORMAL: Layout = Layout { width: WIDTH, height: HEIGHT, scroll: 0, footer: true, shots: false, banner: false, cut: (0.0, 1.0) };
+
+    #[test]
+    fn banner_keys_normalize_game_titles() {
+        assert_eq!(banner_key("VALORANT"), "valorant");
+        assert_eq!(banner_key("Minecraft 1.21.4"), "minecraft");
+        assert_eq!(banner_key("Minecraft 26.3"), "minecraft");
+        assert_eq!(banner_key("Counter-Strike 2"), "counter-strike 2");
+    }
 
     #[test]
     fn clip_names_split_into_game_and_time() {
@@ -3297,38 +3748,40 @@ mod tests {
 
     #[test]
     fn controls_do_not_overlap() {
-        for (width, height) in [MIN, (WIDTH, HEIGHT), (751, 684), (1100, 900), (2560, 1400)] {
-            let at = Layout { width, height, ..NORMAL };
-            let mut items: Vec<_> = ITEMS.iter().map(|(i, p, _)| (*i, *p, at.area(*i))).collect();
-            // The icons are on top of their own card, so the cards are checked apart.
-            items.extend((0..6).flat_map(|n| [Trim(n), ForDiscord(n), Delete(n), DeleteCopy(n)]).map(|i| (i, ALL + 1, at.area(i))));
-            items.extend((0..6).map(|n| (Play(n), ALL + 2, at.area(Play(n)))));
-            for (n, (a, page, [l, t, r, b])) in items.iter().enumerate() {
-                assert!(*l >= 0 && *t >= 0 && l < r && t < b && *r <= width && (*page > ALL || *b <= height), "{a:?}");
-                for (c, page2, [l2, t2, r2, b2]) in &items[n + 1..] {
-                    let apart = page != page2 && (*page != ALL && *page2 != ALL || *page2 > ALL);
-                    assert!(apart || r <= l2 || r2 <= l || b <= t2 || b2 <= t, "{a:?} overlaps {c:?} at {width}x{height}");
+        for banner in [false, true] {
+            for (width, height) in [MIN, (WIDTH, HEIGHT), (751, 684), (1100, 900), (2560, 1400)] {
+                let at = Layout { width, height, banner, ..NORMAL };
+                let mut items: Vec<_> = ITEMS.iter().map(|(i, p, _)| (*i, *p, at.area(*i))).collect();
+                // The icons are on top of their own card, so the cards are checked apart.
+                items.extend((0..6).flat_map(|n| [Trim(n), ForDiscord(n), Delete(n), DeleteCopy(n)]).map(|i| (i, ALL + 1, at.area(i))));
+                items.extend((0..6).map(|n| (Play(n), ALL + 2, at.area(Play(n)))));
+                for (n, (a, page, [l, t, r, b])) in items.iter().enumerate() {
+                    assert!(*l >= 0 && *t >= 0 && l < r && t < b && *r <= width && (*page > ALL || *b <= height), "{a:?}");
+                    for (c, page2, [l2, t2, r2, b2]) in &items[n + 1..] {
+                        let apart = page != page2 && (*page != ALL && *page2 != ALL || *page2 > ALL);
+                        assert!(apart || r <= l2 || r2 <= l || b <= t2 || b2 <= t, "{a:?} overlaps {c:?} at {width}x{height}");
+                    }
                 }
+                for (i, page, [l, t, r, b]) in items.iter().filter(|i| i.1 < ALL && !matches!(i.0, Folder | Games)) {
+                    let inside = PAGES[*page].1.iter().any(|(_, rows)| rows.windows(2).any(|w| w[0] < *t && *b < w[1]));
+                    assert!(inside && *l >= LEFT + INSET && *r <= at.right() - INSET, "{i:?} is not in a row");
+                }
+                // The ends of a clip stay apart, also when they are at the same place.
+                let trimming = Layout { cut: (0.5, 0.5), ..at };
+                let areas = [TrimStart, TrimStop, TrimBack, TrimSave].map(|i| trimming.area(i));
+                assert!(areas[0][2] <= areas[1][0] && areas[2][2] <= areas[3][0] && areas[1][3] <= areas[2][1]);
+                assert!(trimming.trim_box()[3] > 200 && areas[3][3] <= at.bottom());
+                // What can be done with chosen clips fits under them, and Select above them.
+                let areas = [SelectAll, SelectStop, DeleteSelected].map(|i| at.area(i));
+                assert!(areas[0][0] >= LEFT + 80 && areas[0][2] <= areas[1][0] && areas[1][2] <= areas[2][0] && areas[2][3] <= height && areas[0][1] >= at.bottom());
+                assert!(at.area(Select)[1] >= HEADER_HEIGHT - 4 && at.area(Select)[3] <= at.card(0)[1]);
+                // On the page with screenshots the list of games starts after the longer name.
+                let (games, folder) = (Layout { shots: true, ..at }.area(Games), at.area(Folder));
+                assert!(games[0] >= LEFT + 105 && games[0] + 40 < games[2] && games[2] <= folder[0]);
+                // The last clip can be scrolled into view.
+                let end = Layout { scroll: at.max_scroll(50), ..at };
+                assert!(end.card(49)[3] <= end.bottom());
             }
-            for (i, page, [l, t, r, b]) in items.iter().filter(|i| i.1 < ALL && !matches!(i.0, Folder | Games)) {
-                let inside = PAGES[*page].1.iter().any(|(_, rows)| rows.windows(2).any(|w| w[0] < *t && *b < w[1]));
-                assert!(inside && *l >= LEFT + INSET && *r <= at.right() - INSET, "{i:?} is not in a row");
-            }
-            // The ends of a clip stay apart, also when they are at the same place.
-            let trimming = Layout { cut: (0.5, 0.5), ..at };
-            let areas = [TrimStart, TrimStop, TrimBack, TrimSave].map(|i| trimming.area(i));
-            assert!(areas[0][2] <= areas[1][0] && areas[2][2] <= areas[3][0] && areas[1][3] <= areas[2][1]);
-            assert!(trimming.trim_box()[3] > 200 && areas[3][3] <= at.bottom());
-            // What can be done with chosen clips fits under them, and Select above them.
-            let areas = [SelectAll, SelectStop, DeleteSelected].map(|i| at.area(i));
-            assert!(areas[0][0] >= LEFT + 80 && areas[0][2] <= areas[1][0] && areas[1][2] <= areas[2][0] && areas[2][3] <= height && areas[0][1] >= at.bottom());
-            assert!(at.area(Select)[1] >= HEADER_HEIGHT - 4 && at.area(Select)[3] <= at.card(0)[1]);
-            // On the page with screenshots the list of games starts after the longer name.
-            let (games, folder) = (Layout { shots: true, ..at }.area(Games), at.area(Folder));
-            assert!(games[0] >= LEFT + 105 && games[0] + 40 < games[2] && games[2] <= folder[0]);
-            // The last clip can be scrolled into view.
-            let end = Layout { scroll: at.max_scroll(50), ..at };
-            assert!(end.card(49)[3] <= end.bottom());
         }
     }
 }

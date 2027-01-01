@@ -2,6 +2,7 @@
 //! It only asks Windows about windows, never the game itself, so anti-cheat has nothing to see.
 
 use windows::Win32::Foundation::*;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
@@ -39,6 +40,8 @@ pub struct Game {
 
 /// The file of the only game that is recorded. Empty for any game.
 static CHOSEN: Mutex<String> = Mutex::new(String::new());
+static LAST_PID: AtomicU32 = AtomicU32::new(0);
+static LAST_GAME: Mutex<Option<(u32, isize, String, Option<String>)>> = Mutex::new(None);
 
 pub fn choose(file: &str) {
     *CHOSEN.lock().unwrap() = file.into();
@@ -104,18 +107,80 @@ fn is_big(window: HWND) -> bool {
     unsafe { GetClientRect(window, &mut r) }.is_ok() && r.right >= 480 && r.bottom >= 360
 }
 
-/// The game in front, if there is one.
-pub fn current() -> Option<Game> {
+fn remember(game: Game) {
+    if LAST_PID.load(Ordering::Relaxed) == game.process {
+        return;
+    }
+    if let Some(name) = game.name() {
+        let exe = unsafe { path_of(game.process) };
+        if let Ok(mut last) = LAST_GAME.lock() {
+            *last = Some((game.process, game.window.0 as isize, name, exe));
+            LAST_PID.store(game.process, Ordering::Relaxed);
+        }
+    }
+}
+
+unsafe fn window_game(window: HWND, me: u32) -> Option<Game> {
     unsafe {
-        let window = GetForegroundWindow();
-        if window.is_invalid() || !covers_screen(window) {
+        if window.is_invalid() || !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() || !covers_screen(window) {
             return None;
         }
         let process = process_of(window);
+        if process == 0 || process == me {
+            return None;
+        }
         // Without a file name it can't be told apart from an app of Windows itself.
         let name = file_name(process)?;
-        (process != GetCurrentProcessId() && !NOT_GAMES.contains(&name.as_str())).then_some(Game { window, process })
+        (!NOT_GAMES.contains(&name.as_str())).then_some(Game { window, process })
     }
+}
+
+/// The game in front, if there is one.
+pub fn current() -> Option<Game> {
+    let found = unsafe { window_game(GetForegroundWindow(), GetCurrentProcessId()) };
+    if let Some(game) = found {
+        remember(game);
+    }
+    found
+}
+
+/// The active game's window, name, and executable path for the Settings banner, even while Alt+Tabbed into Crust.
+/// Only called while the Settings window is open.
+pub fn active() -> Option<(HWND, String, Option<String>)> {
+    if let Some(g) = recorded() {
+        return Some((g.window, g.name()?, unsafe { path_of(g.process) }));
+    }
+    if let Ok(mut last) = LAST_GAME.lock()
+        && let Some((pid, hwnd, name, exe)) = last.as_ref()
+    {
+        if (Game { window: HWND(*hwnd as _), process: *pid }).is_running() {
+            return Some((HWND(*hwnd as _), name.clone(), exe.clone()));
+        }
+        *last = None;
+        LAST_PID.store(0, Ordering::Relaxed);
+    }
+    let found = find_visible_game()?;
+    remember(found);
+    Some((found.window, found.name()?, unsafe { path_of(found.process) }))
+}
+
+/// Finds a visible fullscreen game in Z-order when Settings is opened while Alt+Tabbed.
+fn find_visible_game() -> Option<Game> {
+    struct Search {
+        me: u32,
+        found: Option<Game>,
+    }
+    unsafe extern "system" fn each(window: HWND, param: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(param.0 as *mut Search) };
+        if let Some(game) = unsafe { window_game(window, search.me) } {
+            search.found = Some(game);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut search = Search { me: unsafe { GetCurrentProcessId() }, found: None };
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(&raw mut search as isize)) };
+    search.found
 }
 
 unsafe fn covers_screen(window: HWND) -> bool {

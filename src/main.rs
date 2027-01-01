@@ -82,6 +82,9 @@ const SOON: usize = 4;
 const SOON_EVERY: u32 = 250;
 /// Opened by the user or by Windows, and not looked for a new version yet.
 static FRESH: AtomicBool = AtomicBool::new(false);
+/// Live state read by the Settings sidebar banner while open.
+pub static IS_ON: AtomicBool = AtomicBool::new(false);
+pub static IS_RECORDING: AtomicBool = AtomicBool::new(false);
 
 // In icon/app.res.
 const ICON_ON: usize = 3;
@@ -290,10 +293,12 @@ impl App {
     fn toggle_recording(&mut self) {
         if self.recording {
             self.recording = false;
+            IS_RECORDING.store(false, Ordering::Relaxed);
             self.shared.lock().unwrap().stop_recording();
             self.saving("Saving recording");
         } else {
             self.recording = true;
+            IS_RECORDING.store(true, Ordering::Relaxed);
             let volume = self.config.own_volume;
             std::thread::spawn(move || sound::play(sound::ON, volume));
             toast::show("Recording started", Look::On, None);
@@ -337,6 +342,7 @@ impl App {
 
     fn finish_files(&mut self) {
         self.recording = false;
+        IS_RECORDING.store(false, Ordering::Relaxed);
         self.shared.lock().unwrap().stop_recording();
         for w in self.writers.drain(..) {
             let _ = w.join();
@@ -380,6 +386,7 @@ impl App {
     fn show(&mut self, n: Notice) {
         if n.recording_ended {
             self.recording = false;
+            IS_RECORDING.store(false, Ordering::Relaxed);
             self.shared.lock().unwrap().stop_recording();
         }
         // Some games hide everything on top of them, so there is a sound too. `saving` played the one for a clip.
@@ -797,6 +804,8 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
 
 /// Runs until the user quits, turns it on or off, or saves new settings.
 fn run(on: bool, show_settings: bool, skip: u32) -> std::result::Result<(), String> {
+    IS_ON.store(on, Ordering::Relaxed);
+    IS_RECORDING.store(false, Ordering::Relaxed);
     let text = |e: windows::core::Error| e.message().to_string();
     unsafe {
         if on {
