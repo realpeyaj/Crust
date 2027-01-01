@@ -2,6 +2,7 @@
 //! (`Crust.exe small`), so nothing of it stays in the memory of the recorder.
 
 use crate::buffer::{Packet, SECOND};
+use crate::config::GpuMode;
 use crate::mp4::set_video_attributes;
 use crate::toast::Look;
 use crate::{encoder, game, mp4, nvidia, sound, toast, video};
@@ -38,7 +39,7 @@ const NO_CODEC: &str = "The clip is HEVC, which Windows can't open on this PC. G
 
 /// Makes the copy next to a clip, or else the newest one, and puts it on the clipboard, to paste into a chat.
 /// `volume` is for Crust's own sounds.
-pub fn run(folder: &Path, volume: u32, hevc: bool, clip: Option<PathBuf>) {
+pub fn run(folder: &Path, volume: u32, hevc: bool, gpu: GpuMode, clip: Option<PathBuf>) {
     let _single = unsafe {
         let single = CreateMutexW(None, false, w!("CrustDiscordCopy"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -52,7 +53,7 @@ pub fn run(folder: &Path, volume: u32, hevc: bool, clip: Option<PathBuf>) {
     };
     let (text, notes, copy) = match clip.or_else(|| newest(folder)) {
         None => ("No clip to copy yet", sound::PROBLEM, None),
-        Some(clip) => match copy_of(&clip, hevc).and_then(|c| to_clipboard(&c).map(|_| c).map_err(|e| e.message().to_string())) {
+        Some(clip) => match copy_of(&clip, hevc, gpu).and_then(|c| to_clipboard(&c).map(|_| c).map_err(|e| e.message().to_string())) {
             Ok(copy) => ("Copied|Press Ctrl+V in Discord", sound::SAVED, Some(copy)),
             Err(e) => {
                 crate::log(&format!("Discord copy: {e}"));
@@ -133,14 +134,14 @@ fn newest(folder: &Path) -> Option<PathBuf> {
     clips(folder).into_iter().map(|c| c.0).find(finished)
 }
 
-fn copy_of(clip: &Path, hevc: bool) -> std::result::Result<PathBuf, String> {
+fn copy_of(clip: &Path, hevc: bool, gpu: GpuMode) -> std::result::Result<PathBuf, String> {
     // A screenshot goes as it is.
     if clip.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
         return Ok(clip.into());
     }
     let size = std::fs::metadata(clip).map_err(|e| e.to_string())?.len();
     // A copy that this PC can't play is no good, whatever was chosen.
-    let hevc = hevc && plays_hevc();
+    let hevc = hevc && plays_hevc(gpu);
     let fits = size <= LIMIT;
     if fits && (hevc || !is_hevc(clip)) {
         return Ok(clip.into());
@@ -157,7 +158,7 @@ fn copy_of(clip: &Path, hevc: bool) -> std::result::Result<PathBuf, String> {
         toast::show(text, Look::On, None);
         // Gets its real name when it is complete.
         let part = name(PART);
-        let made = make(clip, &part, hevc).and_then(|_| std::fs::rename(&part, &copy).map_err(|e| e.to_string()));
+        let made = make(clip, &part, hevc, gpu).and_then(|_| std::fs::rename(&part, &copy).map_err(|e| e.to_string()));
         if made.is_err() {
             let _ = std::fs::remove_file(&part);
             if fits {
@@ -211,11 +212,17 @@ fn to_clipboard(path: &Path) -> Result<()> {
     }
 }
 
+fn gpu_device(gpu: GpuMode) -> Result<(windows::Win32::Graphics::Direct3D11::ID3D11Device, windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext)> {
+    crate::screens::card_for(crate::screens::main(), gpu, crate::screens::on_battery())
+        .and_then(|c| video::create_device(Some(&c)).ok())
+        .map_or_else(|| video::create_device(None), Ok)
+}
+
 /// Whether the graphics card can play HEVC. Discord only plays it with such a card: on a GTX 980 Ti, which can record it
 /// but not play it, the copies had no picture.
-fn plays_hevc() -> bool {
+fn plays_hevc(gpu: GpuMode) -> bool {
     let check = || -> Result<bool> {
-        let device: ID3D11VideoDevice = video::create_device(None)?.0.cast()?;
+        let device: ID3D11VideoDevice = gpu_device(gpu)?.0.cast()?;
         unsafe { Ok(device.CheckVideoDecoderFormat(&D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, DXGI_FORMAT_NV12)?.as_bool()) }
     };
     check().unwrap_or(false)
@@ -249,22 +256,30 @@ fn index(clip: &Path) -> std::io::Result<Vec<u8>> {
     }
 }
 
-fn make(clip: &Path, copy: &Path, hevc: bool) -> std::result::Result<(), String> {
+fn make(clip: &Path, copy: &Path, hevc: bool, gpu: GpuMode) -> std::result::Result<(), String> {
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| e.message().to_string())? };
     let work = || {
         // Encoders went up to 11% over what they were asked for, and a second try takes as long as the first.
         let mut room = LIMIT * 88 / 100;
+        let prefer_igpu = gpu == GpuMode::Integrated || (gpu == GpuMode::Auto && crate::screens::on_battery());
         // Encoders can miss the size they are asked for, so it is checked and tried again smaller.
         for _ in 0..3 {
             // From the best looking one to the one that works everywhere.
             let best = if hevc {
-                shrink(clip, copy, room, How::NvidiaHevc).or_else(|_| shrink(clip, copy, room, How::Hevc))
+                if prefer_igpu {
+                    shrink(clip, copy, room, How::Hevc, gpu)
+                } else {
+                    shrink(clip, copy, room, How::NvidiaHevc, gpu).or_else(|_| shrink(clip, copy, room, How::Hevc, gpu))
+                }
             } else {
                 Err(String::new())
             };
-            best.or_else(|_| shrink(clip, copy, room, How::Nvidia))
-                .or_else(|_| shrink(clip, copy, room, How::H264))
-                .or_else(|_| shrink(clip, copy, room, How::Cpu))?;
+            let next = if prefer_igpu {
+                best.or_else(|_| shrink(clip, copy, room, How::H264, gpu))
+            } else {
+                best.or_else(|_| shrink(clip, copy, room, How::Nvidia, gpu)).or_else(|_| shrink(clip, copy, room, How::H264, gpu))
+            };
+            next.or_else(|_| shrink(clip, copy, room, How::Cpu, gpu))?;
             let size = std::fs::metadata(copy).map_err(|e| e.to_string())?.len();
             if size <= LIMIT {
                 return Ok(());
@@ -322,8 +337,8 @@ fn plan(room: u64, duration: i64, (width, height): (u32, u32), fps: u32, how: Ho
     Some(Plan { width: width / 2 * 2, height: height / 2 * 2, fps: fps.clamp(1, most_fps), video_bitrate, audio_rate })
 }
 
-fn shrink(clip: &Path, copy: &Path, room: u64, how: How) -> std::result::Result<(), String> {
-    unsafe { shrink_file(clip, copy, room, how) }.map_err(|e| e.message().to_string())?.ok_or_else(|| {
+fn shrink(clip: &Path, copy: &Path, room: u64, how: How, gpu: GpuMode) -> std::result::Result<(), String> {
+    unsafe { shrink_file(clip, copy, room, how, gpu) }.map_err(|e| e.message().to_string())?.ok_or_else(|| {
         "This clip is too long for Discord. Pick one of up to 6 minutes.".to_string()
     })
 }
@@ -345,7 +360,7 @@ fn first_fps(clip: &Path) -> Result<u32> {
 
 /// None when the clip is too long.
 #[allow(non_upper_case_globals)] // Windows' own names
-unsafe fn shrink_file(clip: &Path, copy: &Path, room: u64, how: How) -> Result<Option<()>> {
+unsafe fn shrink_file(clip: &Path, copy: &Path, room: u64, how: How, gpu: GpuMode) -> Result<Option<()>> {
     let hevc = matches!(how, How::NvidiaHevc | How::Hevc);
     unsafe {
         let attributes = || -> Result<IMFAttributes> {
@@ -355,7 +370,10 @@ unsafe fn shrink_file(clip: &Path, copy: &Path, room: u64, how: How) -> Result<O
         };
         let (reading, writing) = (attributes()?, attributes()?);
         reading.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
-        let device = if how == How::Cpu { None } else { Some(video::create_device(None)?.0) };
+        let device = if how == How::Cpu { None } else { Some(gpu_device(gpu)?.0) };
+        if matches!(how, How::NvidiaHevc | How::Nvidia) && !device.as_ref().is_some_and(crate::screens::is_nvidia) {
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+        }
         if let Some(device) = &device {
             let (mut token, mut manager) = (0, None);
             MFCreateDXGIDeviceManager(&mut token, &mut manager)?;

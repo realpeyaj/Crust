@@ -2,7 +2,7 @@
 
 use crate::audio::MUTED;
 use crate::buffer::SECOND;
-use crate::config::{self, ACTIVE, Apart, Config, GAME, Hotkey};
+use crate::config::{self, ACTIVE, Apart, Config, GAME, GpuMode, Hotkey};
 use crate::others::{self, Others};
 use crate::screens;
 use crate::status;
@@ -83,7 +83,7 @@ const PAGES: [(&str, &[Group]); 7] = [
     ("Screenshots", &[]),
     ("Audio", &[("PC", &[84, 124, 164, 226, 288]), ("Microphone", &[322, 362, 424, 464, 504]), ("Crust", &[538, 600])]),
     ("Hotkeys", &[("Clips", &[84, 124, 164, 204, 244]), ("On and off", &[278, 318, 358])]),
-    ("Settings", &[("Start", &[84, 124, 164]), ("Files", &[198, 238, 278]), ("Discord", &[312, 352, 392]), ("Performance", &[426, 466, 506]), ("Update", &[540, 580])]),
+    ("Settings", &[("Start", &[84, 124, 164]), ("Files", &[198, 238, 278]), ("Discord", &[312, 352, 392]), ("Performance", &[426, 466, 506, 546]), ("Update", &[580, 620])]),
     ("Help", &[("Found a problem?", &[84, 124, 164]), ("Support", &[198, 238, 278])]),
 ];
 const RECORDING: usize = 0;
@@ -125,6 +125,7 @@ const PC_SOUNDS: [&str; 4] = ["Everything", "Game + Discord", "Game only", "Off"
 /// How good every picture has to look. Lower is better.
 const CONSTANT: [(u32, &str); 3] = [(28, "Constant, small"), (23, "Constant"), (19, "Constant, sharp")];
 const SEPARATE: [(Apart, &str); 3] = [(Apart::No, "Off"), (Apart::Files, "Sound files"), (Apart::Tracks, "Extra tracks")];
+const GPUS: [(GpuMode, &str); 3] = [(GpuMode::Auto, "Auto (save battery)"), (GpuMode::Dedicated, "Dedicated GPU"), (GpuMode::Integrated, "Integrated GPU")];
 /// In the list of sizes, where the user types one.
 const CUSTOM: &str = "Custom...";
 const RATES: [Option<u32>; 7] = [Some(30), Some(50), Some(60), Some(120), Some(144), Some(240), None];
@@ -174,6 +175,7 @@ enum Item {
     DiscordFormat,
     Status,
     Boost,
+    Gpu,
     Storage,
     /// Closes other recorders.
     Recorders,
@@ -218,7 +220,7 @@ enum Item {
 use Item::*;
 
 /// Every control, its page and its clickable area (left, top, right, bottom), in Tab order.
-const ITEMS: [(Item, usize, [i32; 4]); 53] = [
+const ITEMS: [(Item, usize, [i32; 4]); 54] = [
     (Page(RECORDING), ALL, [10, 64, 158, 100]),
     (Page(CLIPS), ALL, [10, 102, 158, 138]),
     (Page(SCREENSHOTS), ALL, [10, 140, 158, 176]),
@@ -260,7 +262,8 @@ const ITEMS: [(Item, usize, [i32; 4]); 53] = [
     (Status, APP, [550, 358, 586, 386]),
     (Recorders, APP, [446, 432, 586, 460]),
     (Boost, APP, [550, 472, 586, 500]),
-    (Update, APP, [446, 546, 586, 574]),
+    (Gpu, APP, [386, 512, 586, 540]),
+    (Update, APP, [446, 586, 586, 614]),
     (Report, HELP, [446, 90, 586, 118]),
     (Log, HELP, [446, 130, 586, 158]),
     (Discord, HELP, [446, 204, 586, 232]),
@@ -292,6 +295,7 @@ fn about(item: Item) -> Option<&'static str> {
         DiscordVolume => "How loud your friends are in your clips, with Game + Discord.",
         Status => "Your Discord profile shows which game you play and that Crust is on, with a picture of the game if Discord has one. Games that Crust doesn't know show as \"A game\". Only while you play.",
         Boost => "When your PC can't keep up, Crust goes before other apps, so videos skip less. Off leaves more for your game.",
+        Gpu => "Which graphics card encodes video. Auto uses the integrated GPU on battery so laptop graphics cards can sleep.",
         PcSound => "Everything is all sound of the output below. Is Discord missing, as with Sonar or Voicemeeter? Pick Game + Discord. Game only leaves out Discord and music while a game is open. Off records just your microphone, if that is on.",
         Mic => "Adds your voice to your clips.",
         PcDevice => "The speakers or headset whose sound is recorded. With Game + Discord or Game only, it doesn't matter while a game is open.",
@@ -473,6 +477,7 @@ impl Draft {
             Storage => return named(STORAGES.map(String::from).into()),
             Source => return named(SOURCES.map(String::from).into()),
             DiscordFormat => return named(DISCORD_FORMATS.map(String::from).into()),
+            Gpu => return named(GPUS.map(|g| g.1.into()).into()),
             PcSound => return named(PC_SOUNDS.map(String::from).into()),
             Rate => {
                 let all = RATES.map(|n| match n {
@@ -523,6 +528,7 @@ impl Draft {
             }
             Storage => self.config.drive = id == STORAGES[1],
             DiscordFormat => self.config.discord_hevc = id == DISCORD_FORMATS[1],
+            Gpu => self.config.gpu = GPUS.iter().find(|g| g.1 == id).map_or(self.config.gpu, |g| g.0),
             PcSound => set_pc_sound(&mut self.config, PC_SOUNDS.iter().position(|s| *s == id).unwrap_or(0)),
             Source if config::only_window(&self.config.monitor) != (id == SOURCES[1]) => self.config.monitor = if id == SOURCES[1] { GAME } else { "" }.into(),
             Source => {}
@@ -573,6 +579,7 @@ impl Draft {
             MicFile if c.mic => c.apart = SEPARATE[next(&[0, 1, 2], c.apart as usize, up)].0,
             Status if !status::APP.is_empty() => c.discord_status = !c.discord_status,
             Boost => c.boost = !c.boost,
+            Gpu => c.gpu = GPUS[next(&[0, 1, 2], c.gpu as usize, up)].0,
             DiscordVolume if c.discord_heard() => {
                 c.discord_volume = nudge(c.discord_volume, 5).clamp(*config::PC_VOLUMES.start(), *config::PC_VOLUMES.end())
             }
@@ -650,6 +657,7 @@ impl Draft {
             Source => SOURCES[config::only_window(&c.monitor) as usize].into(),
             Storage => STORAGES[c.drive as usize].into(),
             DiscordFormat => DISCORD_FORMATS[c.discord_hevc as usize].into(),
+            Gpu => GPUS[c.gpu as usize].1.into(),
             Resolution => size_name(c.video_size),
             SaveKey => c.save_key.text.clone(),
             RecordKey => c.record_key.text.clone(),
@@ -1790,6 +1798,7 @@ impl Painter<'_> {
                 let usable = !status::APP.is_empty();
                 self.switch(Status, "Discord status", usable, usable && draft.config.discord_status);
                 self.switch(Boost, "High priority when busy", true, draft.config.boost);
+                self.dropdown(Gpu, "Encoder GPU", true, &draft);
                 self.switch(Startup, "Start with Windows", true, draft.config.autostart);
                 self.switch(Auto, "Turn on and off with games", true, draft.config.auto_on_off);
                 self.update();
@@ -2551,7 +2560,7 @@ impl Form {
             MicDevice if !self.draft.borrow().config.mic => {}
             PcDevice if !self.draft.borrow().config.pc_sound => {}
             MicFile if !self.draft.borrow().config.mic => {}
-            Quality | Resolution | Rate | Source | Monitor | Storage | DiscordFormat | PcSound | MicDevice | PcDevice | MicFile => self.choose(item),
+            Quality | Resolution | Rate | Source | Monitor | Storage | DiscordFormat | Gpu | PcSound | MicDevice | PcDevice | MicFile => self.choose(item),
             Games => self.choose_game(),
             Recorders => self.close_others(),
             Update => self.update(),
@@ -2663,10 +2672,10 @@ impl Form {
                     self.scroll_to(layout.scroll + by);
                 }
             }
-            (VK_LEFT | VK_RIGHT, Some(item @ (Length | Quality | Source | Monitor | Resolution | Rate | Bitrate | MicVolume | PcVolume | DiscordVolume | OwnVolume | MicDevice | PcDevice | Storage | DiscordFormat | PcSound | MicFile))) => {
+            (VK_LEFT | VK_RIGHT, Some(item @ (Length | Quality | Source | Monitor | Resolution | Rate | Bitrate | MicVolume | PcVolume | DiscordVolume | OwnVolume | MicDevice | PcDevice | Storage | DiscordFormat | Gpu | PcSound | MicFile))) => {
                 self.draft.borrow_mut().step(item, vk == VK_RIGHT)
             }
-            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Quality | Resolution | Storage | DiscordFormat | PcSound | Rate | Source | Monitor | MicDevice | PcDevice | Stretch | Hevc | Mouse | Mic | MicFile | DesktopFolder | Startup | Auto | Status | Boost | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | Browse | Recorders | Update | Report | Log | Discord | Donate | Play(_) | Trim(_) | TrimSave | TrimBack | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Select | SelectAll | SelectStop | DeleteSelected | Folder | Games | Cancel | Minimize | Maximize | Close | Save))) => {
+            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Quality | Resolution | Storage | DiscordFormat | Gpu | PcSound | Rate | Source | Monitor | MicDevice | PcDevice | Stretch | Hevc | Mouse | Mic | MicFile | DesktopFolder | Startup | Auto | Status | Boost | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | Browse | Recorders | Update | Report | Log | Discord | Donate | Play(_) | Trim(_) | TrimSave | TrimBack | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Select | SelectAll | SelectStop | DeleteSelected | Folder | Games | Cancel | Minimize | Maximize | Close | Save))) => {
                 return self.press(item);
             }
             (VK_RETURN, _) if self.trim.borrow().is_none() => return self.save(),
@@ -3059,6 +3068,7 @@ mod tests {
             discord_volume: 100,
             discord_status: false,
             boost: true,
+            gpu: GpuMode::Auto,
             quality: 0,
             own_volume: 100,
             save_key: key(0x46),
@@ -3197,7 +3207,7 @@ mod tests {
     #[test]
     fn every_choice_of_a_list_can_be_picked() {
         let mut d = draft();
-        for item in [Quality, Resolution, Storage, DiscordFormat, PcSound, Rate, MicFile, Source, Monitor] {
+        for item in [Quality, Resolution, Storage, DiscordFormat, Gpu, PcSound, Rate, MicFile, Source, Monitor] {
             for (id, name) in d.choices(item).0.into_iter().filter(|c| c.0 != CUSTOM) {
                 d.choose(item, &id);
                 assert_eq!((d.label(item), d.choices(item).1), (name, id));

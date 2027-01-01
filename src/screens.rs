@@ -1,10 +1,13 @@
 //! The monitors that can be recorded.
 
+use crate::config::GpuMode;
 use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::{ERROR_SUCCESS, POINT};
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput6};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput, IDXGIOutput6};
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::UI::HiDpi::*;
 use windows::core::{Interface, PCWSTR};
 
@@ -113,6 +116,70 @@ pub fn card(monitor: HMONITOR) -> Option<(u32, IDXGIAdapter1, IDXGIOutput)> {
             Some((n, card, output))
         })
     }
+}
+
+/// Whether a graphics adapter is a discrete hardware GPU (at least 512 MB dedicated VRAM, not software).
+pub fn is_discrete(card: &IDXGIAdapter1) -> bool {
+    // DXGI_ADAPTER_FLAG_SOFTWARE = 2
+    unsafe { card.GetDesc1() }.is_ok_and(|d| d.DedicatedVideoMemory >= 512 * 1024 * 1024 && d.Flags & 2 == 0)
+}
+
+/// Whether a graphics adapter is an integrated hardware GPU (less than 512 MB dedicated VRAM, not software).
+pub fn is_integrated(card: &IDXGIAdapter1) -> bool {
+    unsafe { card.GetDesc1() }.is_ok_and(|d| d.DedicatedVideoMemory < 512 * 1024 * 1024 && d.Flags & 2 == 0)
+}
+
+/// Whether a D3D11 device runs on an NVIDIA GPU (avoids loading `nvEncodeAPI64.dll` on Intel or AMD GPUs).
+pub fn is_nvidia(device: &ID3D11Device) -> bool {
+    device
+        .cast::<IDXGIDevice>()
+        .and_then(|d| unsafe { d.GetAdapter() })
+        .and_then(|a| unsafe { a.GetDesc() })
+        .is_ok_and(|d| d.VendorId == 0x10DE)
+}
+
+/// Whether this PC is currently running on battery power.
+pub fn on_battery() -> bool {
+    let mut status = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut status) }.is_ok() && status.ACLineStatus == 0
+}
+
+/// The best graphics card to encode on for `monitor`: the monitor's own discrete GPU if it has one,
+/// otherwise any discrete GPU on the PC (for MUX-less Optimus laptops where displays are wired to the iGPU).
+pub fn preferred_card(monitor: HMONITOR) -> Option<IDXGIAdapter1> {
+    let monitor_card = card(monitor).map(|(_, c, _)| c);
+    if let Some(ref c) = monitor_card
+        && is_discrete(c)
+    {
+        return monitor_card;
+    }
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let discrete = (0..).map_while(|n| factory.EnumAdapters1(n).ok()).find(is_discrete);
+        discrete.or(monitor_card)
+    }
+}
+
+/// Picks the graphics adapter for `monitor` based on `mode` and battery state.
+/// In `Auto` mode, uses the integrated GPU on battery so laptop dGPUs can sleep, and the dedicated GPU when plugged in.
+pub fn card_for(monitor: HMONITOR, mode: GpuMode, battery: bool) -> Option<IDXGIAdapter1> {
+    let want_igpu = match mode {
+        GpuMode::Auto => battery,
+        GpuMode::Dedicated => false,
+        GpuMode::Integrated => true,
+    };
+    if want_igpu {
+        if let Some((_, adapter, _)) = card(monitor)
+            && is_integrated(&adapter)
+        {
+            return Some(adapter);
+        }
+        unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+            return (0..).map_while(|n| factory.EnumAdapters1(n).ok()).find(is_integrated);
+        }
+    }
+    preferred_card(monitor)
 }
 
 /// Whether a monitor shows HDR now. Clips don't have it.

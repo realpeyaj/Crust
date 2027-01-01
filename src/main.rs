@@ -953,7 +953,7 @@ fn start() -> std::result::Result<(), String> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     if arguments.first().is_some_and(|a| a == "small") {
         let config = config::load(&config::file(&app_folder()), false)?;
-        small::run(&config.output, config.own_volume, config.discord_hevc, arguments.get(1).map(Into::into));
+        small::run(&config.output, config.own_volume, config.discord_hevc, config.gpu, arguments.get(1).map(Into::into));
         return Ok(());
     }
     if let [what, clip, width] = &arguments[..]

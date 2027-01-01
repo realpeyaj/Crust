@@ -154,7 +154,7 @@ impl Encoder {
                 continue;
             }
             let bitrate = if hevc { settings.bitrate / 3 * 2 } else { settings.bitrate };
-            if chip && DIRECT.load(Ordering::Relaxed) && std::env::var_os("CRUST_USE_CPU").is_none() {
+            if chip && DIRECT.load(Ordering::Relaxed) && crate::screens::is_nvidia(device) && std::env::var_os("CRUST_USE_CPU").is_none() {
                 match Live::new(device, [settings.width, settings.height], settings.fps, bitrate, hevc, settings.quality) {
                     Ok(live) => return Ok(Encoder { way: Way::Direct(live), hevc, bitrate }),
                     // Other errors only mean that there is no NVIDIA card.

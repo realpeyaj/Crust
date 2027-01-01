@@ -102,14 +102,13 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool, played: &mut Opt
         let (monitor, screen) = if screens_before.1 == 0 && !config.monitor.is_empty() { (screens_before.0, screens::rate(screens_before.0)) } else { screens::find(&config.monitor) };
         let fps = config.fps.unwrap_or_else(|| screen.clamp(10, 240) as u32);
         let rates = (fps, screen);
-        // On the card of the monitor, or every picture has to travel from one card to the other. The first card is the one
-        // that Windows picks by itself. A card that can't encode, such as a USB screen adapter, is no help.
-        let other = screens::card(monitor).filter(|c| c.0 > 0);
-        let on_other = other.and_then(|c| Parts::open(Some(&c.1), monitor, only, config, rates).ok()).filter(|p| p.encoder.is_chip());
-        if on_other.is_some() {
-            log_aside("Recording on the graphics card that the monitor is connected to.".into());
-        }
-        let parts = match on_other {
+        let battery = screens::on_battery();
+        // Pick the GPU for this mode and power state (Auto uses iGPU on battery so laptop dGPUs can sleep,
+        // and prefers the dedicated GPU when plugged in, including on MUX-less Optimus laptops).
+        let on_card = screens::card_for(monitor, config.gpu, battery)
+            .and_then(|c| Parts::open(Some(&c), monitor, only, config, rates).ok())
+            .filter(|p| p.encoder.is_chip());
+        let parts = match on_card {
             Some(p) => p,
             None => Parts::open(None, monitor, only, config, rates)?,
         };
@@ -216,6 +215,14 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool, played: &mut Opt
 
             if frame % fps as i64 == 0 {
                 device.GetDeviceRemovedReason()?;
+                if config.gpu == crate::config::GpuMode::Auto && screens::on_battery() != battery {
+                    log_aside(if screens::on_battery() {
+                        "Switched to battery power. Switching video encoder to integrated GPU.".into()
+                    } else {
+                        "Plugged in. Switching video encoder to dedicated GPU.".into()
+                    });
+                    return Ok(());
+                }
                 if config.fps.is_none() && screens::rate(monitor) != screen {
                     return Ok(());
                 }

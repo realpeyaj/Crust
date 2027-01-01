@@ -10,6 +10,18 @@ pub const PC_VOLUMES: std::ops::RangeInclusive<u32> = 0..=200;
 /// In percent.
 pub const OWN_VOLUMES: std::ops::RangeInclusive<u32> = 0..=100;
 
+/// Which graphics card to use for video encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GpuMode {
+    /// Dedicated GPU when plugged in, integrated GPU when on battery.
+    #[default]
+    Auto,
+    /// Prefer dedicated GPU (NVIDIA or AMD).
+    Dedicated,
+    /// Prefer integrated GPU (Intel or AMD iGPU) for lower power draw.
+    Integrated,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub replay_seconds: u32,
@@ -53,6 +65,8 @@ pub struct Config {
     pub discord_status: bool,
     /// Lets Crust run before other programs while frames get lost.
     pub boost: bool,
+    /// Which GPU encodes video (Auto switches to integrated GPU on battery).
+    pub gpu: GpuMode,
     /// How good every picture has to look, where lower is better. The bit rate is only the limit then. 0 is off.
     pub quality: u32,
     /// Of the sounds Crust itself makes.
@@ -227,6 +241,7 @@ fn defaults(base: &Path) -> Config {
         discord_volume: 100,
         discord_status: true,
         boost: true,
+        gpu: GpuMode::Auto,
         quality: 0,
         own_volume: 100,
         save_key: hotkey_from(2, 0x79).unwrap(),
@@ -256,7 +271,7 @@ fn to_text(c: &Config, base: &Path) -> String {
     format!(
         "# Written by the settings window. Right-click the Crust icon near the clock, then Settings.\n\
          replay_seconds = {}\nbitrate_mbps = {}\nconstant_quality = {}\nfps = {}\nmonitor = {}\nvideo_size = {size}\nstretch = {}\nhevc = {}\ndiscord_copy = {}\nmouse = {}\nreplay_in = {}\npc_sound = {}\ngame_sound_only = {}\ndiscord_sound = {}\ndiscord_volume = {}\ndiscord_status = {}\noutput_device = {}\npc_volume = {}\nmic = {}\nmic_muted = {}\nmic_volume = {}\nmic_device = {}\nmic_own_file = {}\ncrust_volume = {}\n\
-         save_replay_key = {}\nrecord_key = {}\non_off_key = {}\ndiscord_copy_key = {}\nmic_key = {}\nscreenshot_key = {}\nstart_with_windows = {}\nstart_turned_on = {}\nauto_on_off = {}\ngo_first_when_busy = {}\noutput_folder = {}\ndesktop_folder = {}\nsettings_window_size = {}x{}\n",
+         save_replay_key = {}\nrecord_key = {}\non_off_key = {}\ndiscord_copy_key = {}\nmic_key = {}\nscreenshot_key = {}\nstart_with_windows = {}\nstart_turned_on = {}\nauto_on_off = {}\ngo_first_when_busy = {}\ngpu = {}\noutput_folder = {}\ndesktop_folder = {}\nsettings_window_size = {}x{}\n",
         c.replay_seconds,
         c.bitrate_mbps,
         c.quality,
@@ -294,6 +309,11 @@ fn to_text(c: &Config, base: &Path) -> String {
         if c.autostart_on { "on" } else { "off" },
         if c.auto_on_off { "on" } else { "off" },
         if c.boost { "on" } else { "off" },
+        match c.gpu {
+            GpuMode::Auto => "auto",
+            GpuMode::Dedicated => "dedicated",
+            GpuMode::Integrated => "integrated",
+        },
         output.display(),
         if c.desktop_folder { "on" } else { "off" },
         c.window_size.0,
@@ -365,6 +385,14 @@ fn parse(text: &str, base: &Path) -> Result<Config, String> {
             "discord_volume" => c.discord_volume = number(*PC_VOLUMES.start(), *PC_VOLUMES.end())?,
             "discord_status" => c.discord_status = switch()?,
             "go_first_when_busy" => c.boost = switch()?,
+            "gpu" => {
+                c.gpu = match value {
+                    "auto" => GpuMode::Auto,
+                    "dedicated" => GpuMode::Dedicated,
+                    "integrated" => GpuMode::Integrated,
+                    _ => return Err("gpu must be auto, dedicated, or integrated".into()),
+                };
+            }
             "constant_quality" => c.quality = number(0, 51)?,
             "crust_volume" => c.own_volume = number(*OWN_VOLUMES.start(), *OWN_VOLUMES.end())?,
             "save_replay_key" => c.save_key = parse_hotkey(value)?,
@@ -488,6 +516,7 @@ mod tests {
         c.discord_volume = 150;
         c.discord_status = false;
         c.boost = false;
+        c.gpu = GpuMode::Integrated;
         c.quality = 23;
         c.own_volume = 35;
         c.mic_device = "{0.0.1.00000000}.{22e123ab-b54f}".into();
