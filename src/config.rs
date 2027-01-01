@@ -346,7 +346,7 @@ fn parse(text: &str, base: &Path) -> Result<Config, String> {
             "fps" => {
                 c.fps = if value.eq_ignore_ascii_case("auto") { None } else { Some(number(10, 240)?) };
             }
-            "monitor" => c.monitor = value.into(),
+            "monitor" => c.monitor = if value == "auto" { ACTIVE.into() } else { value.into() },
             "video_size" => c.video_size = parse_size(value)?,
             "stretch" => c.stretch = switch()?,
             "hevc" => c.hevc = switch()?,
@@ -384,7 +384,7 @@ fn parse(text: &str, base: &Path) -> Result<Config, String> {
             "discord_sound" => c.discord_sound = switch()?,
             "discord_volume" => c.discord_volume = number(*PC_VOLUMES.start(), *PC_VOLUMES.end())?,
             "discord_status" => c.discord_status = switch()?,
-            "go_first_when_busy" => c.boost = switch()?,
+            "go_first_when_busy" | "priority_boost" => c.boost = switch()?,
             "gpu" => {
                 c.gpu = match value {
                     "auto" => GpuMode::Auto,
@@ -394,14 +394,17 @@ fn parse(text: &str, base: &Path) -> Result<Config, String> {
                 };
             }
             "constant_quality" => c.quality = number(0, 51)?,
+            "cqp" => {
+                c.quality = if value.eq_ignore_ascii_case("off") { 0 } else { number(1, 51)? };
+            }
             "crust_volume" => c.own_volume = number(*OWN_VOLUMES.start(), *OWN_VOLUMES.end())?,
             "save_replay_key" => c.save_key = parse_hotkey(value)?,
             "record_key" => c.record_key = parse_hotkey(value)?,
             "on_off_key" => c.on_off_key = parse_hotkey(value)?,
             "discord_copy_key" => c.discord_key = parse_hotkey(value)?,
             "mic_key" => c.mic_key = parse_hotkey(value)?,
-            // From a version that had them.
-            "short_clip_key" | "short_clip_seconds" => {}
+            // From earlier versions or forks that had them.
+            "short_clip_key" | "short_clip_seconds" | "auto_update" | "recording_indicator" | "include_games" | "exclude_apps" => {}
             "screenshot_key" => c.shot_key = parse_hotkey(value)?,
             "start_with_windows" => c.autostart = switch()?,
             "start_turned_on" => c.autostart_on = switch()?,
@@ -643,5 +646,11 @@ mod tests {
     fn absolute_output_folder_wins() {
         let c = parse("\u{feff}output_folder = E:\\Clips", Path::new("D:\\app")).unwrap();
         assert_eq!(c.output, Path::new("E:\\Clips"));
+    }
+
+    #[test]
+    fn legacy_settings_upgrade_cleanly() {
+        let c = parse("monitor = auto\npriority_boost = off\ncqp = 22\nauto_update = on\nrecording_indicator = off\ninclude_games = \nexclude_apps = \n", Path::new(".")).unwrap();
+        assert_eq!((c.monitor.as_str(), c.boost, c.quality), (ACTIVE, false, 22));
     }
 }
