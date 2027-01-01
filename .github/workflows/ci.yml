@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --target x86_64-pc-windows-gnullvm
+          rustup default stable-x86_64-pc-windows-gnu
+          rustup component add rust-mingw --target x86_64-pc-windows-gnullvm
+      - uses: Swatinem/rust-cache@v2
+      - name: Run unit tests
+        run: cargo test --locked
+      - name: Build release binary
+        run: cargo build --release --locked
