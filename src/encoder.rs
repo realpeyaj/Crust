@@ -156,7 +156,13 @@ impl Encoder {
             let bitrate = if hevc { settings.bitrate / 3 * 2 } else { settings.bitrate };
             if chip && DIRECT.load(Ordering::Relaxed) && crate::screens::is_nvidia(device) && std::env::var_os("CRUST_USE_CPU").is_none() {
                 match Live::new(device, [settings.width, settings.height], settings.fps, bitrate, hevc, settings.quality) {
-                    Ok(live) => return Ok(Encoder { way: Way::Direct(live), hevc, bitrate }),
+                    Ok(live) => {
+                        let gpu = crate::screens::device_name(device);
+                        let codec = if hevc { "HEVC" } else { "H.264" };
+                        let qual = if settings.quality > 0 { format!(", constant quality {}", settings.quality) } else { String::new() };
+                        crate::log(&format!("Using video encoder: NVIDIA Direct NVENC ({codec}{qual}) on {gpu}"));
+                        return Ok(Encoder { way: Way::Direct(live), hevc, bitrate });
+                    }
                     // Other errors only mean that there is no NVIDIA card.
                     Err(e) if e.code() == E_FAIL => crate::log(&format!("{} Using Windows' way.", e.message())),
                     Err(_) => {}
@@ -174,6 +180,10 @@ impl Encoder {
                         }
                         if !chip {
                             crate::log("No video encoder chip available. Encoding on the CPU.");
+                        } else {
+                            let gpu = crate::screens::device_name(device);
+                            let codec = if hevc { "HEVC" } else { "H.264" };
+                            crate::log(&format!("Using video encoder: {} ({codec}) on {gpu}", name(&activate)));
                         }
                         return Ok(Encoder { way: Way::Windows(w), hevc, bitrate });
                     }

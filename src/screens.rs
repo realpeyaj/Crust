@@ -138,6 +138,19 @@ pub fn is_nvidia(device: &ID3D11Device) -> bool {
         .is_ok_and(|d| d.VendorId == 0x10DE)
 }
 
+/// The name of the graphics card backing a D3D11 device, for logging.
+pub fn device_name(device: &ID3D11Device) -> String {
+    device
+        .cast::<IDXGIDevice>()
+        .and_then(|d| unsafe { d.GetAdapter() })
+        .and_then(|a| unsafe { a.GetDesc() })
+        .map(|d| {
+            let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+            String::from_utf16_lossy(&d.Description[..end])
+        })
+        .unwrap_or_default()
+}
+
 /// Whether this PC is currently running on battery power.
 pub fn on_battery() -> bool {
     let mut status = SYSTEM_POWER_STATUS::default();
