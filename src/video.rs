@@ -100,7 +100,7 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool, played: &mut Opt
         let whole = window.is_some() && fills_monitor(*played);
         let only = window.filter(|_| !whole);
         let (monitor, screen) = if screens_before.1 == 0 && !config.monitor.is_empty() { (screens_before.0, screens::rate(screens_before.0)) } else { screens::find(&config.monitor) };
-        let fps = config.fps;
+        let fps = config.fps.unwrap_or_else(|| screen.clamp(10, 240) as u32);
         let rates = (fps, screen);
         // On the card of the monitor, or every picture has to travel from one card to the other. The first card is the one
         // that Windows picks by itself. A card that can't encode, such as a USB screen adapter, is no help.
@@ -216,6 +216,9 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool, played: &mut Opt
 
             if frame % fps as i64 == 0 {
                 device.GetDeviceRemovedReason()?;
+                if config.fps.is_none() && screens::rate(monitor) != screen {
+                    return Ok(());
+                }
                 if screens_now(config, played) != screens_before {
                     return Ok(());
                 }

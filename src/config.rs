@@ -14,7 +14,8 @@ pub const OWN_VOLUMES: std::ops::RangeInclusive<u32> = 0..=100;
 pub struct Config {
     pub replay_seconds: u32,
     pub bitrate_mbps: u32,
-    pub fps: u32,
+    /// None matches the recorded monitor's refresh rate.
+    pub fps: Option<u32>,
     /// The id of the monitor to record, from `screens`, or what `chosen` reads. Empty is the main one.
     pub monitor: String,
     /// None keeps the screen's own size.
@@ -170,7 +171,7 @@ pub fn load(path: &Path, no_chip: bool) -> Result<Config, String> {
     if !path.exists() {
         let mut first = defaults(folder_of(path));
         if no_chip {
-            (first.bitrate_mbps, first.fps, first.video_size) = (10, 30, Some((1280, 720)));
+            (first.bitrate_mbps, first.fps, first.video_size) = (10, Some(30), Some((1280, 720)));
         }
         save(path, &first)?;
     }
@@ -204,7 +205,7 @@ fn defaults(base: &Path) -> Config {
     Config {
         replay_seconds: 60,
         bitrate_mbps: 20,
-        fps: 60,
+        fps: Some(60),
         monitor: String::new(),
         video_size: Some((1920, 1080)),
         stretch: true,
@@ -244,6 +245,7 @@ fn defaults(base: &Path) -> Config {
 }
 
 fn to_text(c: &Config, base: &Path) -> String {
+    let fps = c.fps.map_or("auto".into(), |n| n.to_string());
     let size = c.video_size.map_or("screen".into(), |(w, h)| format!("{w}x{h}"));
     // Folders next to the app stay relative, so the app can be moved.
     let output = match c.output.strip_prefix(base) {
@@ -258,7 +260,7 @@ fn to_text(c: &Config, base: &Path) -> String {
         c.replay_seconds,
         c.bitrate_mbps,
         c.quality,
-        c.fps,
+        fps,
         c.monitor,
         if c.stretch { "on" } else { "off" },
         if c.hevc { "on" } else { "off" },
@@ -321,7 +323,9 @@ fn parse(text: &str, base: &Path) -> Result<Config, String> {
         match key {
             "replay_seconds" => c.replay_seconds = number(*SECONDS.start(), *SECONDS.end())?,
             "bitrate_mbps" => c.bitrate_mbps = number(1, 150)?,
-            "fps" => c.fps = number(10, 240)?,
+            "fps" => {
+                c.fps = if value.eq_ignore_ascii_case("auto") { None } else { Some(number(10, 240)?) };
+            }
             "monitor" => c.monitor = value.into(),
             "video_size" => c.video_size = parse_size(value)?,
             "stretch" => c.stretch = switch()?,
@@ -464,6 +468,7 @@ mod tests {
         let mut c = defaults(base);
         assert_eq!(parse(&to_text(&c, base), base), Ok(c.clone()));
         c.video_size = None;
+        c.fps = None;
         c.stretch = false;
         c.monitor = "6c1e-5b09-4352".into();
         c.hevc = true;
@@ -527,13 +532,13 @@ mod tests {
         bring(&old, &file(&new));
         assert!(!file(&new).exists(), "no Crust there any more");
         std::fs::create_dir_all(old.join("Recordings")).unwrap();
-        save(&file(&old), &Config { fps: 45, ..defaults(&old) }).unwrap();
+        save(&file(&old), &Config { fps: Some(45), ..defaults(&old) }).unwrap();
         bring(&old, &file(&new));
         let c = load(&file(&new), false).unwrap();
-        assert_eq!((c.fps, c.output), (45, old.join("Recordings")));
-        save(&file(&new), &Config { fps: 30, ..defaults(&new) }).unwrap();
+        assert_eq!((c.fps, c.output), (Some(45), old.join("Recordings")));
+        save(&file(&new), &Config { fps: Some(30), ..defaults(&new) }).unwrap();
         bring(&old, &file(&new));
-        assert_eq!(load(&file(&new), false).unwrap().fps, 30, "its own settings stay");
+        assert_eq!(load(&file(&new), false).unwrap().fps, Some(30), "its own settings stay");
         let _ = std::fs::remove_dir_all(&base);
     }
 

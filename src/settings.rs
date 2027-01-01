@@ -127,7 +127,7 @@ const CONSTANT: [(u32, &str); 3] = [(28, "Constant, small"), (23, "Constant"), (
 const SEPARATE: [(Apart, &str); 3] = [(Apart::No, "Off"), (Apart::Files, "Sound files"), (Apart::Tracks, "Extra tracks")];
 /// In the list of sizes, where the user types one.
 const CUSTOM: &str = "Custom...";
-const RATES: [u32; 6] = [30, 50, 60, 120, 144, 240];
+const RATES: [Option<u32>; 7] = [Some(30), Some(50), Some(60), Some(120), Some(144), Some(240), None];
 /// None is the game's own size.
 const SIZES: [Option<(u32, u32)>; 6] =
     [None, Some((1280, 720)), Some((1600, 900)), Some((1920, 1080)), Some((2560, 1440)), Some((3840, 2160))];
@@ -474,7 +474,13 @@ impl Draft {
             Source => return named(SOURCES.map(String::from).into()),
             DiscordFormat => return named(DISCORD_FORMATS.map(String::from).into()),
             PcSound => return named(PC_SOUNDS.map(String::from).into()),
-            Rate => return (RATES.map(|n| (n.to_string(), format!("{n} FPS"))).into(), c.fps.to_string()),
+            Rate => {
+                let all = RATES.map(|n| match n {
+                    Some(n) => (n.to_string(), format!("{n} FPS")),
+                    None => ("auto".into(), "Match Hz".into()),
+                });
+                return (all.into(), c.fps.map_or("auto".into(), |n| n.to_string()));
+            }
             Monitor if config::only_window(&c.monitor) => {
                 // The chosen one stays on the list while it is closed. The title of a game can change, its file doesn't.
                 let chosen = config::chosen(&c.monitor);
@@ -505,7 +511,7 @@ impl Draft {
 
     fn choose(&mut self, item: Item, id: &str) {
         match item {
-            Rate => self.config.fps = id.parse().unwrap_or(self.config.fps),
+            Rate => self.config.fps = if id == "auto" { None } else { id.parse().ok().or(self.config.fps) },
             Quality => {
                 self.config.quality = CONSTANT.iter().find(|q| q.1 == id).map_or(0, |q| q.0);
                 self.config.bitrate_mbps = QUALITIES.iter().find(|q| q.1 == id).map_or(self.config.bitrate_mbps, |q| q.0);
@@ -545,7 +551,12 @@ impl Draft {
             }
             Bitrate => c.bitrate_mbps = nudge(c.bitrate_mbps, 1).clamp(*BITRATES.start(), *BITRATES.end()),
             Quality => (c.bitrate_mbps, c.quality) = (next(&QUALITIES.map(|q| q.0), c.bitrate_mbps, up), 0),
-            Rate => c.fps = next(&RATES, c.fps, up),
+            Rate => match c.fps {
+                Some(n) if n >= 240 && up => c.fps = None,
+                None if !up => c.fps = Some(240),
+                None => {}
+                Some(n) => c.fps = Some(next(&[30, 50, 60, 120, 144, 240], n, up)),
+            },
             Resolution => c.video_size = next(&sizes(screens::size(&c.monitor)), c.video_size, up),
             // The game's own size has nothing to stretch.
             Stretch if c.video_size.is_some() => c.stretch = !c.stretch,
@@ -634,7 +645,7 @@ impl Draft {
             Quality => {
                 QUALITIES.iter().find(|q| q.0 == c.bitrate_mbps).map_or("Custom", |q| q.1).into()
             }
-            Rate => format!("{} FPS", c.fps),
+            Rate => c.fps.map_or("Match Hz".into(), |n| format!("{n} FPS")),
             PcSound => PC_SOUNDS[pc_sound(c)].into(),
             Source => SOURCES[config::only_window(&c.monitor) as usize].into(),
             Storage => STORAGES[c.drive as usize].into(),
@@ -3027,7 +3038,7 @@ mod tests {
         Draft::new(&Config {
             replay_seconds: 60,
             bitrate_mbps: 26,
-            fps: 60,
+            fps: Some(60),
             monitor: String::new(),
             video_size: Some((1920, 1080)),
             stretch: true,
@@ -3076,7 +3087,9 @@ mod tests {
         for _ in 0..5 {
             d.step(Rate, true);
         }
-        assert_eq!(d.config.fps, 240);
+        assert_eq!(d.config.fps, None);
+        d.step(Rate, false);
+        assert_eq!(d.config.fps, Some(240));
     }
 
     #[test]
@@ -3244,7 +3257,9 @@ mod tests {
         assert_eq!((d.label(PcDevice), d.config.mic_device.as_str()), ("Headset".into(), ""));
         assert_eq!(d.choices(Rate).1, "60");
         d.choose(Rate, "50");
-        assert_eq!((d.config.fps, d.label(Rate)), (50, "50 FPS".into()));
+        assert_eq!((d.config.fps, d.label(Rate)), (Some(50), "50 FPS".into()));
+        d.choose(Rate, "auto");
+        assert_eq!((d.config.fps, d.label(Rate)), (None, "Match Hz".into()));
     }
 
     #[test]
