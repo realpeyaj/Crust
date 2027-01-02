@@ -1,5 +1,5 @@
 use crate::buffer::{Packet, SECOND, Shared};
-use crate::config::{Apart, Config};
+use crate::config::{Apart, Config, Noise};
 use crate::game::{self, Game};
 use crate::now;
 use std::collections::VecDeque;
@@ -97,12 +97,91 @@ fn wait(game: &mut Track, mut discord: Option<&mut Track>) {
     }
 }
 
+/// Lightweight zero-dependency microphone noise suppressor: 80 Hz rumble high-pass filter plus an adaptive soft-knee gate.
+struct Suppressor {
+    level: Noise,
+    /// Previous input and output samples (L, R) for the 80 Hz high-pass filter.
+    prev_in: [f32; 2],
+    prev_out: [f32; 2],
+    /// Running estimate of the quiet room noise floor (RMS in 0.0..=1.0).
+    floor: f32,
+    /// Current smoothed gain (0.0..=1.0) applied per sample to avoid clicks.
+    gain: f32,
+    /// Remaining frames to keep the gate open after speech drops below threshold.
+    hold: u32,
+}
+
+impl Suppressor {
+    fn new(level: Noise) -> Self {
+        Suppressor { level, prev_in: [0.0; 2], prev_out: [0.0; 2], floor: 0.004, gain: 1.0, hold: 0 }
+    }
+
+    fn process(&mut self, data: &mut [u8]) {
+        if self.level == Noise::Off || data.len() < 4 {
+            return;
+        }
+        // 1st-order high-pass at ~80 Hz (48 kHz sample rate): removes desk thumps, AC hum, and fan rumble.
+        const HP_ALPHA: f32 = 0.9896;
+        let (min_thresh, mult, min_gain, hold_max) = match self.level {
+            Noise::Off => return,
+            Noise::Low => (0.008_f32, 2.2_f32, 0.12_f32, 7_200_u32),
+            Noise::High => (0.020_f32, 3.0_f32, 0.02_f32, 8_640_u32),
+        };
+        // Process in 10 ms (480-frame / 1920-byte) windows for smooth envelope tracking.
+        for chunk in data.chunks_mut(1920) {
+            let frames = chunk.len() / 4;
+            if frames == 0 {
+                break;
+            }
+            let mut sum_sq = 0.0_f32;
+            let mut filtered = [0.0_f32; 960];
+            for (i, frame) in chunk.chunks_exact(4).enumerate() {
+                for ch in 0..2 {
+                    let x = i16::from_le_bytes([frame[ch * 2], frame[ch * 2 + 1]]) as f32 / 32768.0;
+                    let y = HP_ALPHA * (self.prev_out[ch] + x - self.prev_in[ch]);
+                    self.prev_in[ch] = x;
+                    self.prev_out[ch] = y;
+                    filtered[i * 2 + ch] = y;
+                    sum_sq += y * y;
+                }
+            }
+            let rms = (sum_sq / (frames * 2) as f32).sqrt();
+            if rms < self.floor {
+                self.floor = self.floor * 0.85 + rms * 0.15;
+            } else if rms < self.floor * 1.8 {
+                self.floor = (self.floor * 0.992 + rms * 0.008).min(0.05);
+            }
+            let thresh = (self.floor * mult).max(min_thresh);
+            let target = if rms >= thresh {
+                self.hold = hold_max;
+                1.0
+            } else if self.hold > 0 {
+                self.hold = self.hold.saturating_sub(frames as u32);
+                1.0
+            } else {
+                let ratio = (rms / thresh).clamp(0.0, 1.0);
+                min_gain + (1.0 - min_gain) * ratio * ratio
+            };
+            // Smooth per-sample attack (~4 ms) and release (~80 ms) to avoid clicks.
+            let step = if target > self.gain { 0.005 } else { 0.00025 };
+            for (i, frame) in chunk.chunks_exact_mut(4).enumerate() {
+                self.gain += (target - self.gain) * step;
+                for ch in 0..2 {
+                    let out = (filtered[i * 2 + ch] * self.gain * 32768.0).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+                    frame[ch * 2..ch * 2 + 2].copy_from_slice(&out.to_le_bytes());
+                }
+            }
+        }
+    }
+}
+
 /// Collects what the PC plays and the microphone, mixed or apart.
 pub fn run(shared: &Shared, config: &Config, stop: &AtomicBool, report: impl Fn(&str)) {
     let mut game = Track::new(eRender, config.output_device.clone());
     game.off = !config.pc_sound;
     game.game_only = config.game_only;
     let mut voice = config.mic.then(|| Track::new(eCapture, config.mic_device.clone()));
+    let mut suppressor = Suppressor::new(config.mic_noise);
     let mut discord = (config.pc_sound && config.game_only && config.discord_sound).then(|| Track { discord: true, ..Track::new(eRender, String::new()) });
     if config.pc_sound && config.game_only {
         // A busy game must not make this late, see `wait`.
@@ -138,12 +217,21 @@ pub fn run(shared: &Shared, config: &Config, stop: &AtomicBool, report: impl Fn(
             let volume = if MUTED.load(Ordering::Relaxed) { 0 } else { config.mic_volume };
             let sound = match &mut voice {
                 None => (p, None),
-                Some(v) if config.apart != Apart::No => {
+                Some(v) => {
                     let silence = Packet { data: vec![0; p.data.len()].into(), ..p };
-                    let mic = mix(silence, &mut v.packets, volume);
-                    (p, Some(mic))
+                    let mut mic = mix(silence, &mut v.packets, volume);
+                    if volume > 0 && config.mic_noise != Noise::Off {
+                        let mut buf = mic.data.to_vec();
+                        suppressor.process(&mut buf);
+                        mic.data = buf.into();
+                    }
+                    if config.apart != Apart::No {
+                        (p, Some(mic))
+                    } else {
+                        let mut one = VecDeque::from([mic]);
+                        (mix(p, &mut one, 100), None)
+                    }
                 }
-                Some(v) => (mix(p, &mut v.packets, volume), None),
             };
             shared.lock().unwrap().push_audio(sound);
         }
@@ -628,5 +716,29 @@ mod tests {
         t.idle(3600 * SECOND, &mut |_| count += 1);
         assert_eq!(count, 0);
         assert_eq!(t.next(), 3600 * SECOND - SECOND / 10);
+    }
+
+    #[test]
+    fn noise_suppression_quiets_hum_and_keeps_speech() {
+        let mut s = Suppressor::new(Noise::High);
+        let mut quiet = vec![0u8; (RATE / 2 * BLOCK) as usize];
+        for (i, frame) in quiet.chunks_exact_mut(4).enumerate() {
+            let v = ((i as f32 * 60.0 * std::f32::consts::TAU / RATE as f32).sin() * 150.0) as i16;
+            frame[0..2].copy_from_slice(&v.to_le_bytes());
+            frame[2..4].copy_from_slice(&v.to_le_bytes());
+        }
+        s.process(&mut quiet);
+        let tail_peak = quiet[quiet.len() / 2..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs()).max().unwrap_or(0);
+        assert!(tail_peak < 60, "expected hum to be suppressed, got peak {tail_peak}");
+
+        let mut voice = vec![0u8; (RATE / 5 * BLOCK) as usize];
+        for (i, frame) in voice.chunks_exact_mut(4).enumerate() {
+            let v = ((i as f32 * 440.0 * std::f32::consts::TAU / RATE as f32).sin() * 8000.0) as i16;
+            frame[0..2].copy_from_slice(&v.to_le_bytes());
+            frame[2..4].copy_from_slice(&v.to_le_bytes());
+        }
+        s.process(&mut voice);
+        let voice_peak = voice[voice.len() / 2..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs()).max().unwrap_or(0);
+        assert!(voice_peak > 6500, "expected speech to stay clear, got peak {voice_peak}");
     }
 }

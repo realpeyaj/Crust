@@ -2,7 +2,7 @@
 
 use crate::audio::MUTED;
 use crate::buffer::SECOND;
-use crate::config::{self, ACTIVE, Apart, Config, GAME, Hotkey};
+use crate::config::{self, ACTIVE, Apart, Config, GAME, Hotkey, Noise};
 use crate::others::{self, Others};
 use crate::screens;
 use crate::status;
@@ -81,7 +81,7 @@ const PAGES: [(&str, &[Group]); 7] = [
     ("Recording", &[("Instant replay", &[84, 162, 202]), ("Display", &[236, 276, 316, 356]), ("Quality", &[390, 452, 492, 532, 572, 612])]),
     ("Clips", &[]),
     ("Screenshots", &[]),
-    ("Audio", &[("PC", &[84, 124, 164, 226, 288]), ("Microphone", &[322, 362, 424, 464, 504]), ("Crust", &[538, 600])]),
+    ("Audio", &[("PC", &[80, 120, 160, 214, 268]), ("Microphone", &[300, 340, 394, 434, 474, 514]), ("Crust", &[546, 604])]),
     ("Hotkeys", &[("Clips", &[84, 124, 164, 204, 244]), ("On and off", &[278, 318, 358])]),
     ("Settings", &[("Start", &[84, 124, 164]), ("Files", &[198, 238, 278]), ("Discord", &[312, 352, 392]), ("Performance", &[426, 466, 506]), ("Update", &[540, 580])]),
     ("Help", &[("Found a problem?", &[84, 124, 164]), ("Support", &[198, 238, 278])]),
@@ -125,6 +125,7 @@ const PC_SOUNDS: [&str; 4] = ["Everything", "Game + Discord", "Game only", "Off"
 /// How good every picture has to look. Lower is better.
 const CONSTANT: [(u32, &str); 3] = [(28, "Constant, small"), (23, "Constant"), (19, "Constant, sharp")];
 const SEPARATE: [(Apart, &str); 3] = [(Apart::No, "Off"), (Apart::Files, "Sound files"), (Apart::Tracks, "Extra tracks")];
+const NOISES: [(Noise, &str); 3] = [(Noise::Off, "Off"), (Noise::Low, "Low"), (Noise::High, "High")];
 /// In the list of sizes, where the user types one.
 const CUSTOM: &str = "Custom...";
 const RATES: [u32; 6] = [30, 50, 60, 120, 144, 240];
@@ -160,6 +161,7 @@ enum Item {
     MicDevice,
     MicVolume,
     MicFile,
+    MicNoise,
     OwnVolume,
     SaveKey,
     RecordKey,
@@ -218,7 +220,7 @@ enum Item {
 use Item::*;
 
 /// Every control, its page and its clickable area (left, top, right, bottom), in Tab order.
-const ITEMS: [(Item, usize, [i32; 4]); 53] = [
+const ITEMS: [(Item, usize, [i32; 4]); 54] = [
     (Page(RECORDING), ALL, [10, 64, 158, 100]),
     (Page(CLIPS), ALL, [10, 102, 158, 138]),
     (Page(SCREENSHOTS), ALL, [10, 140, 158, 176]),
@@ -237,15 +239,16 @@ const ITEMS: [(Item, usize, [i32; 4]); 53] = [
     (Resolution, RECORDING, [426, 498, 586, 526]),
     (Rate, RECORDING, [426, 538, 586, 566]),
     (Hevc, RECORDING, [550, 578, 586, 606]),
-    (PcSound, SOUND, [426, 90, 586, 118]),
-    (PcDevice, SOUND, [316, 130, 586, 158]),
-    (PcVolume, SOUND, [206, 198, 586, 222]),
-    (DiscordVolume, SOUND, [206, 260, 586, 284]),
-    (MicDevice, SOUND, [316, 328, 586, 356]),
-    (MicVolume, SOUND, [206, 396, 586, 420]),
-    (Mic, SOUND, [550, 430, 586, 458]),
-    (MicFile, SOUND, [426, 470, 586, 498]),
-    (OwnVolume, SOUND, [206, 572, 586, 596]),
+    (PcSound, SOUND, [426, 86, 586, 114]),
+    (PcDevice, SOUND, [316, 126, 586, 154]),
+    (PcVolume, SOUND, [206, 188, 586, 210]),
+    (DiscordVolume, SOUND, [206, 242, 586, 264]),
+    (MicDevice, SOUND, [316, 306, 586, 334]),
+    (MicVolume, SOUND, [206, 368, 586, 390]),
+    (Mic, SOUND, [550, 400, 586, 428]),
+    (MicFile, SOUND, [426, 440, 586, 468]),
+    (MicNoise, SOUND, [426, 480, 586, 508]),
+    (OwnVolume, SOUND, [206, 576, 586, 598]),
     (SaveKey, HOTKEYS, [446, 90, 586, 118]),
     (RecordKey, HOTKEYS, [446, 130, 586, 158]),
     (ShotKey, HOTKEYS, [446, 170, 586, 198]),
@@ -298,6 +301,7 @@ fn about(item: Item) -> Option<&'static str> {
         MicDevice => "The microphone that is recorded.",
         MicVolume => "How loud your voice is in your clips.",
         MicFile => "Also saves your voice and the game apart, for editing: as two files next to the clip, or as extra tracks inside it. Players still play everything together.",
+        MicNoise => "Reduces background fan, hum, and keyboard noise on your microphone.",
         OwnVolume => "How loud Crust's own sounds are, like the one for a saved replay. They play when you let go.",
         RecordKey => "Records everything from the first press until you press it again.",
         SaveKey => "Saves what just happened, as far back as the replay length.",
@@ -470,6 +474,7 @@ impl Draft {
                 return (all, if known { now } else { CUSTOM.into() });
             }
             MicFile => return named(SEPARATE.map(|s| s.1.into()).into()),
+            MicNoise => return named(NOISES.map(|n| n.1.into()).into()),
             Storage => return named(STORAGES.map(String::from).into()),
             Source => return named(SOURCES.map(String::from).into()),
             DiscordFormat => return named(DISCORD_FORMATS.map(String::from).into()),
@@ -511,6 +516,7 @@ impl Draft {
                 self.config.bitrate_mbps = QUALITIES.iter().find(|q| q.1 == id).map_or(self.config.bitrate_mbps, |q| q.0);
             }
             MicFile => self.config.apart = SEPARATE.iter().find(|s| s.1 == id).map_or(self.config.apart, |s| s.0),
+            MicNoise => self.config.mic_noise = NOISES.iter().find(|n| n.1 == id).map_or(self.config.mic_noise, |n| n.0),
             Resolution => {
                 let all = sizes(screens::size(&self.config.monitor));
                 self.config.video_size = all.into_iter().find(|s| size_name(*s) == id).unwrap_or(self.config.video_size);
@@ -560,6 +566,7 @@ impl Draft {
             }
             Mic => c.mic = !c.mic,
             MicFile if c.mic => c.apart = SEPARATE[next(&[0, 1, 2], c.apart as usize, up)].0,
+            MicNoise if c.mic => c.mic_noise = NOISES[next(&[0, 1, 2], c.mic_noise as usize, up)].0,
             Status if !status::APP.is_empty() => c.discord_status = !c.discord_status,
             Boost => c.boost = !c.boost,
             DiscordVolume if c.discord_heard() => {
@@ -625,6 +632,7 @@ impl Draft {
             Monitor if c.monitor == GAME => ANY_GAME.into(),
             Monitor => config::chosen(&c.monitor).map_or_else(|| device_name(&self.monitors, &c.monitor), |(_, name)| name.into()),
             MicFile => SEPARATE[c.apart as usize].1.into(),
+            MicNoise => NOISES[c.mic_noise as usize].1.into(),
             DiscordVolume => format!("{}%", c.discord_volume),
             MicVolume => format!("{}%", c.mic_volume),
             PcVolume => format!("{}%", c.pc_volume),
@@ -1760,6 +1768,7 @@ impl Painter<'_> {
                 self.slider(MicVolume, "Microphone volume", &draft, None);
                 self.switch(Mic, if muted { "Record microphone (off by hotkey)" } else { "Record microphone" }, true, draft.config.mic);
                 self.dropdown(MicFile, "Separate audio", draft.config.mic, &draft);
+                self.dropdown(MicNoise, "Noise suppression", draft.config.mic, &draft);
                 self.slider(OwnVolume, "Notification sounds", &draft, None);
             }
             HOTKEYS => {
@@ -2540,7 +2549,8 @@ impl Form {
             MicDevice if !self.draft.borrow().config.mic => {}
             PcDevice if !self.draft.borrow().config.pc_sound => {}
             MicFile if !self.draft.borrow().config.mic => {}
-            Quality | Resolution | Rate | Source | Monitor | Storage | DiscordFormat | PcSound | MicDevice | PcDevice | MicFile => self.choose(item),
+            MicNoise if !self.draft.borrow().config.mic => {}
+            Quality | Resolution | Rate | Source | Monitor | Storage | DiscordFormat | PcSound | MicDevice | PcDevice | MicFile | MicNoise => self.choose(item),
             Games => self.choose_game(),
             Recorders => self.close_others(),
             Update => self.update(),
@@ -2652,10 +2662,10 @@ impl Form {
                     self.scroll_to(layout.scroll + by);
                 }
             }
-            (VK_LEFT | VK_RIGHT, Some(item @ (Length | Quality | Source | Monitor | Resolution | Rate | Bitrate | MicVolume | PcVolume | DiscordVolume | OwnVolume | MicDevice | PcDevice | Storage | DiscordFormat | PcSound | MicFile))) => {
+            (VK_LEFT | VK_RIGHT, Some(item @ (Length | Quality | Source | Monitor | Resolution | Rate | Bitrate | MicVolume | PcVolume | DiscordVolume | OwnVolume | MicDevice | PcDevice | Storage | DiscordFormat | PcSound | MicFile | MicNoise))) => {
                 self.draft.borrow_mut().step(item, vk == VK_RIGHT)
             }
-            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Quality | Resolution | Storage | DiscordFormat | PcSound | Rate | Source | Monitor | MicDevice | PcDevice | Stretch | Hevc | Mouse | Mic | MicFile | DesktopFolder | Startup | Auto | Status | Boost | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | Browse | Recorders | Update | Report | Log | Discord | Donate | Play(_) | Trim(_) | TrimSave | TrimBack | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Select | SelectAll | SelectStop | DeleteSelected | Folder | Games | Cancel | Minimize | Maximize | Close | Save))) => {
+            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Quality | Resolution | Storage | DiscordFormat | PcSound | Rate | Source | Monitor | MicDevice | PcDevice | Stretch | Hevc | Mouse | Mic | MicFile | MicNoise | DesktopFolder | Startup | Auto | Status | Boost | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | Browse | Recorders | Update | Report | Log | Discord | Donate | Play(_) | Trim(_) | TrimSave | TrimBack | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Select | SelectAll | SelectStop | DeleteSelected | Folder | Games | Cancel | Minimize | Maximize | Close | Save))) => {
                 return self.press(item);
             }
             (VK_RETURN, _) if self.trim.borrow().is_none() => return self.save(),
@@ -3044,6 +3054,7 @@ mod tests {
             mic_device: String::new(),
             output_device: String::new(),
             apart: Apart::No,
+            mic_noise: Noise::Off,
             discord_sound: false,
             discord_volume: 100,
             discord_status: false,
@@ -3184,7 +3195,7 @@ mod tests {
     #[test]
     fn every_choice_of_a_list_can_be_picked() {
         let mut d = draft();
-        for item in [Quality, Resolution, Storage, DiscordFormat, PcSound, Rate, MicFile, Source, Monitor] {
+        for item in [Quality, Resolution, Storage, DiscordFormat, PcSound, Rate, MicFile, MicNoise, Source, Monitor] {
             for (id, name) in d.choices(item).0.into_iter().filter(|c| c.0 != CUSTOM) {
                 d.choose(item, &id);
                 assert_eq!((d.label(item), d.choices(item).1), (name, id));
