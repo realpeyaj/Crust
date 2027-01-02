@@ -217,6 +217,7 @@ pub fn run(shared: &Shared, config: &Config, stop: &AtomicBool, report: impl Fn(
             let volume = if MUTED.load(Ordering::Relaxed) { 0 } else { config.mic_volume };
             let sound = match &mut voice {
                 None => (p, None),
+                Some(v) if config.apart == Apart::No && (volume == 0 || config.mic_noise == Noise::Off) => (mix(p, &mut v.packets, volume), None),
                 Some(v) => {
                     let silence = Packet { data: vec![0; p.data.len()].into(), ..p };
                     let mut mic = mix(silence, &mut v.packets, volume);
