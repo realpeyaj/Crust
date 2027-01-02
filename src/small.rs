@@ -37,8 +37,8 @@ const KEEP: Duration = Duration::from_secs(24 * 60 * 60);
 const NO_CODEC: &str = "The clip is HEVC, which Windows can't open on this PC. Get HEVC Video Extensions from the Microsoft Store, or turn off \"Smaller video (HEVC)\" on the Recording page for new clips.";
 
 /// Makes the copy next to a clip, or else the newest one, and puts it on the clipboard, to paste into a chat.
-/// `volume` is for Crust's own sounds.
-pub fn run(folder: &Path, volume: u32, hevc: bool, clip: Option<PathBuf>) {
+/// `volume` is for Crust's own sounds. When `edit` is set (`start, stop, game_vol, mic_vol`), exports that edited clip first.
+pub fn run(folder: &Path, volume: u32, hevc: bool, clip: Option<PathBuf>, edit: Option<(i64, i64, u32, u32)>) {
     let _single = unsafe {
         let single = CreateMutexW(None, false, w!("CrustDiscordCopy"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -52,13 +52,19 @@ pub fn run(folder: &Path, volume: u32, hevc: bool, clip: Option<PathBuf>) {
     };
     let (text, notes, copy) = match clip.or_else(|| newest(folder)) {
         None => ("No clip to copy yet", sound::PROBLEM, None),
-        Some(clip) => match copy_of(&clip, hevc).and_then(|c| to_clipboard(&c).map(|_| c).map_err(|e| e.message().to_string())) {
-            Ok(copy) => ("Copied|Press Ctrl+V in Discord", sound::SAVED, Some(copy)),
-            Err(e) => {
-                crate::log(&format!("Discord copy: {e}"));
-                (if e == NO_CODEC { "Windows can't open this HEVC clip|Turn HEVC off for new clips" } else { "Could not make the Discord copy" }, sound::PROBLEM, None)
+        Some(clip) => {
+            let made = match edit {
+                Some((start, stop, game_vol, mic_vol)) => copy_of_edited(&clip, start, stop, game_vol, mic_vol, hevc),
+                None => copy_of(&clip, hevc),
+            };
+            match made.and_then(|c| to_clipboard(&c).map(|_| c).map_err(|e| e.message().to_string())) {
+                Ok(copy) => ("Copied|Press Ctrl+V in Discord", sound::SAVED, Some(copy)),
+                Err(e) => {
+                    crate::log(&format!("Discord copy: {e}"));
+                    (if e == NO_CODEC { "Windows can't open this HEVC clip|Turn HEVC off for new clips" } else { "Could not make the Discord copy" }, sound::PROBLEM, None)
+                }
             }
-        },
+        }
     };
     let toast = toast::show(text, if copy.is_some() { Look::On } else { Look::Problem }, copy);
     sound::play(notes, volume);
@@ -131,6 +137,43 @@ fn newest(folder: &Path) -> Option<PathBuf> {
         std::thread::sleep(Duration::from_millis(250));
     }
     clips(folder).into_iter().map(|c| c.0).find(finished)
+}
+
+fn copy_of_edited(clip: &Path, start: i64, stop: i64, game_vol: u32, mic_vol: u32, hevc: bool) -> std::result::Result<PathBuf, String> {
+    let text = if game::current().is_some() { "Making a Discord copy|Slower while you play" } else { "Making a Discord copy" };
+    toast::show(text, Look::On, None);
+    let stem = clip.file_stem().unwrap_or_default().to_string_lossy();
+    let temp = clip.with_file_name(format!("{stem}{MARK} edit{PART}.mp4"));
+    let copy = copy_name(clip);
+    let part = clip.with_file_name(format!("{stem}{MARK}{PART}.mp4"));
+    let result = crate::trim::export_to(clip, &temp, start, stop, game_vol, mic_vol).and_then(|()| {
+        let size = std::fs::metadata(&temp).map_err(|e| e.to_string())?.len();
+        let hevc = hevc && plays_hevc();
+        let fits = size <= LIMIT;
+        if fits && (hevc || !is_hevc(&temp)) {
+            let _ = std::fs::remove_file(&copy);
+            std::fs::rename(&temp, &copy).map_err(|e| e.to_string())?;
+            return Ok(copy.clone());
+        }
+        if is_hevc(&temp) && !encoder::opens_hevc() {
+            return if fits {
+                let _ = std::fs::remove_file(&copy);
+                std::fs::rename(&temp, &copy).map_err(|e| e.to_string())?;
+                Ok(copy.clone())
+            } else {
+                Err(NO_CODEC.into())
+            };
+        }
+        make(&temp, &part, hevc).and_then(|_| {
+            let _ = std::fs::remove_file(&copy);
+            std::fs::rename(&part, &copy).map(|()| copy.clone()).map_err(|e| e.to_string())
+        })
+    });
+    let _ = std::fs::remove_file(&temp);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result
 }
 
 fn copy_of(clip: &Path, hevc: bool) -> std::result::Result<PathBuf, String> {
