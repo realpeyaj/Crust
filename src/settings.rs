@@ -382,10 +382,10 @@ impl Layout {
                 TrimSeek => [tl, t + 50, tr, t + 158],
                 TrimStart => [self.cut_at(self.cut.0) - 10, t + 66, self.cut_at(self.cut.0), t + 98],
                 TrimStop => [self.cut_at(self.cut.1), t + 66, self.cut_at(self.cut.1) + 10, t + 98],
-                TrimGameMute => [LEFT + 8, t + 106, LEFT + 28, t + 128],
-                TrimGameVol => [LEFT + 32, t + 106, LEFT + 96, t + 128],
-                TrimMicMute => [LEFT + 8, t + 134, LEFT + 28, t + 156],
-                TrimMicVol => [LEFT + 32, t + 134, LEFT + 96, t + 156],
+                TrimGameMute => [LEFT + 8, t + 106, LEFT + 26, t + 126],
+                TrimGameVol => [LEFT + 64, t + 106, LEFT + 114, t + 126],
+                TrimMicMute => [LEFT + 8, t + 134, LEFT + 26, t + 154],
+                TrimMicVol => [LEFT + 64, t + 134, LEFT + 114, t + 154],
                 TrimRename => [LEFT, t + 172, LEFT + 76, t + 204],
                 TrimBack => [r - 262, t + 172, r - 202, t + 204],
                 TrimDiscord => [r - 194, t + 172, r - 108, t + 204],
@@ -443,7 +443,7 @@ impl Layout {
 
     /// Horizontal pixel span of the timeline track (leaving room on the left for audio track controls).
     fn cut_bounds(self) -> (i32, i32) {
-        (LEFT + 104, self.right() - 12)
+        (LEFT + 120, self.right() - 12)
     }
 
     /// Where a part of the clip is on the line under its picture.
@@ -1616,11 +1616,11 @@ impl Painter<'_> {
         let mute_a = self.at.area(mute_item);
         let vol_a = self.at.area(vol_item);
         let mid_y = (vol_a[1] + vol_a[3]) / 2;
-        self.text(label, [mute_a[0], mute_a[1] - 11, vol_a[2], mute_a[1] + 2], SMALL, if muted { DIM } else { TEXT }, DT_LEFT | DT_SINGLELINE);
-        // Mute button ("M" or speaker bar)
+        // Single-line track controls: [mute] Label [---o---] (no vertical overlap between Game and Mic rows).
         let m_bg = if muted { 0x4A2224 } else if self.hover(mute_item) { TRACK } else { SIDE };
-        self.round([mute_a[0], mute_a[1] + 2, mute_a[2], mute_a[3] - 2], 4, m_bg, true);
+        self.round([mute_a[0], mute_a[1] + 1, mute_a[2], mute_a[3] - 1], 4, m_bg, true);
         self.text(if muted { "x" } else { "\u{266A}" }, mute_a, SMALL, if muted { ERROR } else { accent }, CENTER);
+        self.text(label, [mute_a[2] + 4, mute_a[1], vol_a[0] - 2, mute_a[3]], SMALL, if muted { DIM } else { TEXT }, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         // Mini volume slider (0..200%)
         let (vl, vr) = (vol_a[0] + 4, vol_a[2] - 4);
         let frac = if muted { 0.0 } else { (volume.min(200) as f32) / 200.0 };
@@ -3681,11 +3681,22 @@ mod tests {
                 let inside = PAGES[*page].1.iter().any(|(_, rows)| rows.windows(2).any(|w| w[0] < *t && *b < w[1]));
                 assert!(inside && *l >= LEFT + INSET && *r <= at.right() - INSET, "{i:?} is not in a row");
             }
-            // The ends of a clip stay apart, also when they are at the same place.
+            // The ends of a clip stay apart, also when they are at the same place, and no editor controls overlap.
             let trimming = Layout { cut: (0.5, 0.5), ..at };
             let areas = [TrimStart, TrimStop, TrimBack, TrimSave].map(|i| trimming.area(i));
             assert!(areas[0][2] <= areas[1][0] && areas[2][2] <= areas[3][0] && areas[1][3] <= areas[2][1]);
             assert!(trimming.trim_box()[3] > 200 && areas[3][3] <= at.bottom());
+            let editor = [
+                TrimPrev, TrimNext, TrimReveal, TrimPlay, TrimBack5, TrimToggle, TrimFwd5, TrimAspect,
+                TrimGameMute, TrimGameVol, TrimMicMute, TrimMicVol, TrimRename, TrimBack, TrimDiscord, TrimSave,
+            ]
+            .map(|i| (i, trimming.area(i)));
+            for (n, (a, [l, t, r, b])) in editor.iter().enumerate() {
+                assert!(*l >= LEFT && *t >= 0 && l < r && t < b && *r <= width && *b <= at.bottom(), "{a:?} out of bounds at {width}x{height}");
+                for (c, [l2, t2, r2, b2]) in &editor[n + 1..] {
+                    assert!(r <= l2 || r2 <= l || b <= t2 || b2 <= t, "{a:?} overlaps {c:?} at {width}x{height}");
+                }
+            }
             // What can be done with chosen clips fits under them, and Select above them.
             let areas = [SelectAll, SelectStop, DeleteSelected].map(|i| at.area(i));
             assert!(areas[0][0] >= LEFT + 80 && areas[0][2] <= areas[1][0] && areas[1][2] <= areas[2][0] && areas[2][3] <= height && areas[0][1] >= at.bottom());

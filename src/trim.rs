@@ -341,11 +341,18 @@ impl Trimmer {
         if target.exists() {
             return Err("A clip with that name already exists.".into());
         }
-        // Release preview handles before renaming on Windows.
+        // Release preview handles before renaming on Windows; retry briefly while the helper process exits.
         self.ask = None;
         self.screen = None;
-        std::thread::sleep(Duration::from_millis(60));
-        std::fs::rename(&self.clip, &target).map_err(|_| "Could not rename the clip. Close it in other apps first.".to_string())?;
+        let mut renamed = Err(std::io::Error::other(""));
+        for _ in 0..10 {
+            renamed = std::fs::rename(&self.clip, &target);
+            if renamed.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        renamed.map_err(|_| "Could not rename the clip. Close it in other apps first.".to_string())?;
         let old_copy = crate::small::copy_name(&self.clip);
         if old_copy.exists() {
             let _ = std::fs::rename(&old_copy, crate::small::copy_name(&target));
@@ -769,8 +776,8 @@ unsafe fn audio_streams(reader: &IMFSourceReader) -> Vec<u32> {
     found
 }
 
-/// Decodes one audio stream (or separate file) into `WAVE_BINS` peak bars (`0..=255`).
-unsafe fn scan_wave(path: &Path, stream: u32, length: i64) -> Result<Vec<u8>> {
+/// Opens a source reader configured to output 48 kHz 16-bit stereo PCM for one audio stream.
+unsafe fn open_pcm_reader(path: &Path, stream: u32) -> Result<IMFSourceReader> {
     unsafe {
         let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path), None)?;
         reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
@@ -782,6 +789,14 @@ unsafe fn scan_wave(path: &Path, stream: u32, length: i64) -> Result<Vec<u8>> {
         pcm.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE as u32)?;
         pcm.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
         reader.SetCurrentMediaType(stream, None, &pcm)?;
+        Ok(reader)
+    }
+}
+
+/// Decodes one audio stream (or separate file) into `WAVE_BINS` peak bars (`0..=255`).
+unsafe fn scan_wave(path: &Path, stream: u32, length: i64) -> Result<Vec<u8>> {
+    unsafe {
+        let reader = open_pcm_reader(path, stream)?;
         let mut peaks = vec![0u16; WAVE_BINS];
         let total = length.max(1);
         loop {
@@ -1027,21 +1042,21 @@ fn vertical_size((w, h): (u32, u32)) -> (u32, u32) {
     (cw, ch)
 }
 
-/// Copies the centered `dst_w x dst_h` 9:16 slice from an NV12 frame (`src_w x src_h`, tightly packed stride `src_w`).
-fn crop_nv12(src: &[u8], (src_w, src_h): (usize, usize), (dst_w, dst_h): (usize, usize), out: &mut Vec<u8>) {
+/// Copies the centered `dst_w x dst_h` 9:16 slice from an NV12 frame (`src_w x src_h`, row stride `stride`).
+fn crop_nv12(src: &[u8], stride: usize, (src_w, src_h): (usize, usize), (dst_w, dst_h): (usize, usize), out: &mut Vec<u8>) {
     let x0 = ((src_w.saturating_sub(dst_w)) / 2) & !1;
     let y0 = ((src_h.saturating_sub(dst_h)) / 2) & !1;
     out.clear();
     out.reserve(dst_w * dst_h * 3 / 2);
     // Y plane
     for y in 0..dst_h {
-        let row = (y0 + y) * src_w + x0;
+        let row = (y0 + y) * stride + x0;
         out.extend_from_slice(&src[row..row + dst_w]);
     }
     // Interleaved UV plane
-    let uv_base = src_w * src_h;
+    let uv_base = stride * src_h;
     for y in 0..dst_h / 2 {
-        let row = uv_base + (y0 / 2 + y) * src_w + x0;
+        let row = uv_base + (y0 / 2 + y) * stride + x0;
         out.extend_from_slice(&src[row..row + dst_w]);
     }
 }
@@ -1062,16 +1077,7 @@ fn mix_pcm(game: &[u8], mic: &[u8], game_vol: u32, mic_vol: u32) -> Vec<u8> {
 /// Decodes one PCM audio stream between `[start, stop)` into contiguous 48 kHz 16-bit stereo bytes.
 unsafe fn decode_pcm(path: &Path, stream: u32, start: i64, stop: i64) -> Result<Vec<u8>> {
     unsafe {
-        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path), None)?;
-        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-        reader.SetStreamSelection(stream, true)?;
-        let pcm = MFCreateMediaType()?;
-        pcm.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-        pcm.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
-        pcm.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
-        pcm.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE as u32)?;
-        pcm.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-        reader.SetCurrentMediaType(stream, None, &pcm)?;
+        let reader = open_pcm_reader(path, stream)?;
         reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(start.max(0)))?;
         let mut bytes = Vec::new();
         loop {
@@ -1251,6 +1257,11 @@ unsafe fn export_vertical_inner(clip: &Path, to: &Path, start: i64, stop: i64, g
         nv12_in.SetUINT64(&MF_MT_FRAME_SIZE, mp4::pack(src_w, src_h))?;
         nv12_in.SetUINT32(&MF_MT_DEFAULT_STRIDE, src_w)?;
         reader.SetCurrentMediaType(VIDEO, None, &nv12_in)?;
+        let actual_stride = reader
+            .GetCurrentMediaType(VIDEO)
+            .and_then(|t| t.GetUINT32(&MF_MT_DEFAULT_STRIDE))
+            .map(|s| (s as i32).unsigned_abs().max(src_w))
+            .unwrap_or(src_w) as usize;
 
         let writer = MFCreateSinkWriterFromURL(&HSTRING::from(to), None, &wattr)?;
         let h264 = MFCreateMediaType()?;
@@ -1288,9 +1299,9 @@ unsafe fn export_vertical_inner(clip: &Path, to: &Path, start: i64, stop: i64, g
                 let buffer = sample.ConvertToContiguousBuffer()?;
                 let (mut ptr, mut len) = (std::ptr::null_mut(), 0);
                 buffer.Lock(&mut ptr, None, Some(&mut len))?;
-                let need = (src_w as usize) * (src_h as usize) * 3 / 2;
+                let need = actual_stride * (src_h as usize) * 3 / 2;
                 if len as usize >= need {
-                    crop_nv12(std::slice::from_raw_parts(ptr, need), (src_w as usize, src_h as usize), (dst_w as usize, dst_h as usize), &mut cropped);
+                    crop_nv12(std::slice::from_raw_parts(ptr, need), actual_stride, (src_w as usize, src_h as usize), (dst_w as usize, dst_h as usize), &mut cropped);
                 }
                 let _ = buffer.Unlock();
                 if cropped.len() == (dst_w as usize) * (dst_h as usize) * 3 / 2 {
@@ -1467,7 +1478,7 @@ mod tests {
         // 8x4 NV12 -> center-crop 4x4
         let src: Vec<u8> = (0u8..48).collect();
         let mut out = Vec::new();
-        crop_nv12(&src, (8, 4), (4, 4), &mut out);
+        crop_nv12(&src, 8, (8, 4), (4, 4), &mut out);
         assert_eq!(out.len(), 24);
         assert_eq!(&out[0..4], &[2, 3, 4, 5]);
         assert_eq!(&out[16..20], &[34, 35, 36, 37]);
