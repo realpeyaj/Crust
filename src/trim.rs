@@ -33,8 +33,6 @@ use windows::core::{BSTR, Error, GUID, HRESULT, HSTRING, Interface, Result, impl
 pub const MARK: &str = " trimmed";
 /// Subfolder for trimmed clips when kept apart from raw ones.
 pub const FOLDER: &str = "Trimmed";
-/// Added when exporting a 9:16 vertical clip.
-pub const VERTICAL: &str = " vertical";
 /// The shortest clip that can be made.
 pub const SHORTEST: i64 = SECOND;
 /// Pictures are at least this wide, or as wide as they are shown in a bigger window.
@@ -124,8 +122,6 @@ pub struct Trimmer {
     pub mic_volume: u32,
     pub game_muted: bool,
     pub mic_muted: bool,
-    /// Export center-cropped 9:16 vertical video.
-    pub vertical: bool,
     /// The other process ends when this is gone.
     ask: Option<ChildStdin>,
     process: Option<OwnedHandle>,
@@ -268,7 +264,6 @@ impl Trimmer {
             mic_volume: 100,
             game_muted: false,
             mic_muted: false,
-            vertical: false,
             ask,
             process,
             size: [0; 2],
@@ -318,7 +313,7 @@ impl Trimmer {
         self.ask(&format!("vol {vol}"));
     }
 
-    /// Whether anything has been trimmed, remixed, muted, or switched to vertical 9:16.
+    /// Whether anything has been trimmed, remixed, or muted.
     pub fn has_changes(&self) -> bool {
         let v = self.view.lock().unwrap();
         if v.length <= 0 {
@@ -326,7 +321,6 @@ impl Trimmer {
         }
         v.start > 0
             || v.stop < v.length
-            || self.vertical
             || self.effective_game_volume() != 100
             || (v.tracks >= 2 && self.effective_mic_volume() != 100)
     }
@@ -344,7 +338,6 @@ impl Trimmer {
             self.clip.display().to_string(),
             self.effective_game_volume().to_string(),
             self.effective_mic_volume().to_string(),
-            if self.vertical { "9:16".into() } else { "original".into() },
         ])
     }
 
@@ -994,19 +987,17 @@ unsafe fn watch(clip: &Path, widest: u32, asked: &Receiver<Ask>) -> Result<()> {
 }
 
 /// The name for an exported clip, next to the one it comes from or in a Trimmed subfolder when `own_folder` is on.
-fn new_name(clip: &Path, own_folder: bool, vertical: bool) -> PathBuf {
+fn new_name(clip: &Path, own_folder: bool) -> PathBuf {
     let stem = clip.file_stem().unwrap_or_default().to_string_lossy();
     // Cut again: the mark is there already.
     let stem = stem.split_once(MARK).map_or(&*stem, |(before, _)| before);
-    let stem = stem.split_once(VERTICAL).map_or(stem, |(before, _)| before);
     let parent = clip.parent().unwrap_or(Path::new("."));
     let folder = if own_folder && !parent.file_name().is_some_and(|n| n.eq_ignore_ascii_case(FOLDER)) {
         parent.join(FOLDER)
     } else {
         parent.to_path_buf()
     };
-    let tag = if vertical { format!("{MARK}{VERTICAL}") } else { MARK.into() };
-    let name = |end: &str| folder.join(format!("{stem}{tag}{end}.mp4"));
+    let name = |end: &str| folder.join(format!("{stem}{MARK}{end}.mp4"));
     std::iter::once(name("")).chain((2..).map(|n| name(&format!(" ({n})")))).find(|p| !p.exists()).unwrap()
 }
 
@@ -1016,7 +1007,6 @@ pub fn run(arguments: &[String], volume: u32, own_folder: bool) {
     let (Ok(start), Ok(stop)) = (start.parse(), stop.parse()) else { return };
     let game_vol: u32 = rest.first().and_then(|s| s.parse().ok()).unwrap_or(100).min(200);
     let mic_vol: u32 = rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(100).min(200);
-    let vertical = rest.get(2).is_some_and(|s| s == "9:16");
     let clip = Path::new(clip);
     let playing = game::current().is_some();
     unsafe {
@@ -1025,20 +1015,13 @@ pub fn run(arguments: &[String], volume: u32, own_folder: bool) {
         crate::screens::be_sharp();
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
-    if vertical || playing || std::fs::metadata(clip).is_ok_and(|m| m.len() > 500_000_000) {
-        let msg = if vertical {
-            if playing { "Making vertical clip|Slower while you play" } else { "Making vertical clip" }
-        } else if playing {
-            "Trimming your clip|Slower while you play"
-        } else {
-            "Trimming your clip"
-        };
-        toast::show(msg, Look::On, None);
+    if playing || std::fs::metadata(clip).is_ok_and(|m| m.len() > 500_000_000) {
+        toast::show(if playing { "Trimming your clip|Slower while you play" } else { "Trimming your clip" }, Look::On, None);
     }
-    let made = cut(clip, start, stop, own_folder, game_vol, mic_vol, vertical);
+    let made = cut(clip, start, stop, own_folder, game_vol, mic_vol);
     let _ = unsafe { SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_END) };
     let (text, look, notes) = match &made {
-        Ok(_) => (if vertical { "Vertical clip saved" } else { "Trimmed clip saved" }, Look::On, sound::SAVED),
+        Ok(_) => ("Trimmed clip saved", Look::On, sound::SAVED),
         Err(e) => {
             crate::log(&format!("Trim: {e}"));
             ("Could not save the clip", Look::Problem, sound::PROBLEM)
@@ -1055,14 +1038,13 @@ pub fn run(arguments: &[String], volume: u32, own_folder: bool) {
     let _ = toast.join();
 }
 
-fn cut(clip: &Path, start: i64, stop: i64, own_folder: bool, game_vol: u32, mic_vol: u32, vertical: bool) -> std::result::Result<PathBuf, String> {
-    let to = new_name(clip, own_folder, vertical);
+fn cut(clip: &Path, start: i64, stop: i64, own_folder: bool, game_vol: u32, mic_vol: u32) -> std::result::Result<PathBuf, String> {
+    let to = new_name(clip, own_folder);
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| e.message().to_string())? };
-    let remix_audio = game_vol != 100 || mic_vol != 100;
-    let result = if !vertical && !remix_audio {
+    let result = if game_vol == 100 && mic_vol == 100 {
         cut_file(clip, &to, start, stop, None).map(|from| {
             for (old, new) in mp4::part_names(clip).iter().zip(mp4::part_names(&to)).filter(|(old, _)| old.exists()) {
                 // The clip itself matters more.
@@ -1073,36 +1055,10 @@ fn cut(clip: &Path, start: i64, stop: i64, own_folder: bool, game_vol: u32, mic_
             to
         })
     } else {
-        export_edited(clip, &to, start, stop, game_vol, mic_vol, vertical).map(|()| to)
+        export_remixed(clip, &to, start, stop, game_vol, mic_vol).map(|()| to)
     };
     let _ = unsafe { MFShutdown() };
     result
-}
-
-/// Center-crops a 9:16 vertical target size from a source resolution (even dimensions, width divisible by 4).
-fn vertical_size((w, h): (u32, u32)) -> (u32, u32) {
-    let ch = (h & !1).max(2);
-    let cw = (((ch as u64 * 9 / 16) as u32) & !3).clamp(4, w & !3);
-    (cw, ch)
-}
-
-/// Copies the centered `dst_w x dst_h` 9:16 slice from an NV12 frame (`src_w x src_h`, row stride `stride`).
-fn crop_nv12(src: &[u8], stride: usize, (src_w, src_h): (usize, usize), (dst_w, dst_h): (usize, usize), out: &mut Vec<u8>) {
-    let x0 = ((src_w.saturating_sub(dst_w)) / 2) & !1;
-    let y0 = ((src_h.saturating_sub(dst_h)) / 2) & !1;
-    out.clear();
-    out.reserve(dst_w * dst_h * 3 / 2);
-    // Y plane
-    for y in 0..dst_h {
-        let row = (y0 + y) * stride + x0;
-        out.extend_from_slice(&src[row..row + dst_w]);
-    }
-    // Interleaved UV plane
-    let uv_base = stride * src_h;
-    for y in 0..dst_h / 2 {
-        let row = uv_base + (y0 / 2 + y) * stride + x0;
-        out.extend_from_slice(&src[row..row + dst_w]);
-    }
 }
 
 /// Mixes 16-bit stereo PCM frames from game and optional mic buffers with independent volume scaling (0..=200%).
@@ -1155,21 +1111,14 @@ unsafe fn decode_pcm(path: &Path, stream: u32, start: i64, stop: i64) -> Result<
     }
 }
 
-/// Exports an edited clip: lossless video copy when horizontal, or 9:16 center-crop H.264 when vertical, with optional audio remix.
-fn export_edited(clip: &Path, to: &Path, start: i64, stop: i64, game_vol: u32, mic_vol: u32, vertical: bool) -> std::result::Result<(), String> {
+/// Exports a trimmed clip with lossless video copy and freshly remixed AAC audio.
+fn export_remixed(clip: &Path, to: &Path, start: i64, stop: i64, game_vol: u32, mic_vol: u32) -> std::result::Result<(), String> {
     let mut part = to.as_os_str().to_owned();
     part.push(".part");
     let part = PathBuf::from(part);
-    let made = unsafe {
-        if vertical {
-            export_vertical_inner(clip, &part, start, stop, game_vol, mic_vol, true)
-                .or_else(|_| export_vertical_inner(clip, &part, start, stop, game_vol, mic_vol, false))
-        } else {
-            export_remixed_inner(clip, &part, start, stop, game_vol, mic_vol)
-        }
-    }
-    .map_err(|e| format!("{} ({:#010x})", e.message(), e.code().0))
-    .and_then(|()| std::fs::rename(&part, to).map_err(|e| e.to_string()));
+    let made = unsafe { export_remixed_inner(clip, &part, start, stop, game_vol, mic_vol) }
+        .map_err(|e| format!("{} ({:#010x})", e.message(), e.code().0))
+        .and_then(|()| std::fs::rename(&part, to).map_err(|e| e.to_string()));
     if made.is_err() {
         let _ = std::fs::remove_file(&part);
     }
@@ -1255,105 +1204,6 @@ unsafe fn export_remixed_inner(clip: &Path, to: &Path, start: i64, stop: i64, ga
                     sample.SetUINT64(&MFSampleExtension_DecodeTimestamp, (decode - z) as u64)?;
                 }
                 writer.WriteSample(vtrack, &sample)?;
-            }
-            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-                break;
-            }
-        }
-        let from = zero.ok_or_else(|| Error::from(MF_E_INVALIDMEDIATYPE))?;
-        if let Some(atrack) = atrack
-            && let Some(pcm) = build_mixed_audio(clip, &audio, from, stop, game_vol, mic_vol)?
-        {
-            write_pcm_chunks(&writer, atrack, &pcm)?;
-        }
-        writer.Finalize()
-    }
-}
-
-/// Center-crops the clip to 9:16 vertical H.264 and writes remixed (or full-volume) AAC audio.
-unsafe fn export_vertical_inner(clip: &Path, to: &Path, start: i64, stop: i64, game_vol: u32, mic_vol: u32, hw: bool) -> Result<()> {
-    unsafe {
-        let mut rattr = None;
-        MFCreateAttributes(&mut rattr, 3)?;
-        let rattr = rattr.unwrap();
-        rattr.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
-        let mut wattr = None;
-        MFCreateAttributes(&mut wattr, 4)?;
-        let wattr = wattr.unwrap();
-        wattr.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
-        wattr.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
-        if hw {
-            wattr.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
-        }
-
-        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(clip), &rattr)?;
-        let audio = audio_streams(&reader);
-        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-        reader.SetStreamSelection(VIDEO, true)?;
-        let native = reader.GetNativeMediaType(VIDEO, 0)?;
-        let sz = native.GetUINT64(&MF_MT_FRAME_SIZE)?;
-        let rate = native.GetUINT64(&MF_MT_FRAME_RATE)?;
-        let (src_w, src_h) = ((sz >> 32) as u32, sz as u32);
-        let fps = ((rate >> 32) as f64 / (rate as u32).max(1) as f64).round().clamp(1.0, 240.0) as u32;
-        let (dst_w, dst_h) = vertical_size((src_w, src_h));
-
-        let nv12_in = MFCreateMediaType()?;
-        nv12_in.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        nv12_in.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-        nv12_in.SetUINT64(&MF_MT_FRAME_SIZE, mp4::pack(src_w, src_h))?;
-        nv12_in.SetUINT32(&MF_MT_DEFAULT_STRIDE, src_w)?;
-        reader.SetCurrentMediaType(VIDEO, None, &nv12_in)?;
-        let actual_stride = reader
-            .GetCurrentMediaType(VIDEO)
-            .and_then(|t| t.GetUINT32(&MF_MT_DEFAULT_STRIDE))
-            .map(|s| (s as i32).unsigned_abs().max(src_w))
-            .unwrap_or(src_w) as usize;
-
-        let writer = MFCreateSinkWriterFromURL(&HSTRING::from(to), None, &wattr)?;
-        let h264 = MFCreateMediaType()?;
-        mp4::set_video_attributes(&h264, dst_w, dst_h, fps)?;
-        h264.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
-        h264.SetUINT32(&MF_MT_AVG_BITRATE, 12_000_000)?;
-        h264.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
-        let vtrack = writer.AddStream(&h264)?;
-
-        let nv12_out = MFCreateMediaType()?;
-        mp4::set_video_attributes(&nv12_out, dst_w, dst_h, fps)?;
-        nv12_out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-        nv12_out.SetUINT32(&MF_MT_DEFAULT_STRIDE, dst_w)?;
-        writer.SetInputMediaType(vtrack, &nv12_out, None)?;
-
-        let atrack = (!audio.is_empty()).then(|| mp4::add_sound(&writer, 24_000)).transpose()?;
-
-        reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(start.max(0)))?;
-        writer.BeginWriting()?;
-        let mut cropped = Vec::with_capacity((dst_w * dst_h * 3 / 2) as usize);
-        let mut zero = None;
-        let frame_dur = SECOND / fps as i64;
-        loop {
-            let (mut flags, mut time, mut sample) = (0, 0, None);
-            reader.ReadSample(VIDEO, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample))?;
-            if let Some(sample) = sample {
-                if time < start {
-                    continue;
-                }
-                if time >= stop {
-                    break;
-                }
-                let z = *zero.get_or_insert(time);
-                let dur = sample.GetSampleDuration().unwrap_or(frame_dur).max(1);
-                let buffer = sample.ConvertToContiguousBuffer()?;
-                let (mut ptr, mut len) = (std::ptr::null_mut(), 0);
-                buffer.Lock(&mut ptr, None, Some(&mut len))?;
-                let need = actual_stride * (src_h as usize) * 3 / 2;
-                if len as usize >= need {
-                    crop_nv12(std::slice::from_raw_parts(ptr, need), actual_stride, (src_w as usize, src_h as usize), (dst_w as usize, dst_h as usize), &mut cropped);
-                }
-                let _ = buffer.Unlock();
-                if cropped.len() == (dst_w as usize) * (dst_h as usize) * 3 / 2 {
-                    let out_sample = mp4::sample(time - z, dur, false, &cropped)?;
-                    writer.WriteSample(vtrack, &out_sample)?;
-                }
             }
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                 break;
@@ -1498,19 +1348,18 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("crust-trim-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let clip = folder.join("GAME 1.mp4");
-        assert_eq!(new_name(&clip, false, false), folder.join("GAME 1 trimmed.mp4"));
-        assert_eq!(new_name(&clip, false, true), folder.join("GAME 1 trimmed vertical.mp4"));
+        assert_eq!(new_name(&clip, false), folder.join("GAME 1 trimmed.mp4"));
         std::fs::write(folder.join("GAME 1 trimmed.mp4"), "").unwrap();
         for from in [&clip, &folder.join("GAME 1 trimmed.mp4"), &folder.join("GAME 1 trimmed (2).mp4")] {
-            assert_eq!(new_name(from, false, false), folder.join("GAME 1 trimmed (2).mp4"));
+            assert_eq!(new_name(from, false), folder.join("GAME 1 trimmed (2).mp4"));
         }
         let trimmed = folder.join(FOLDER);
-        assert_eq!(new_name(&clip, true, false), trimmed.join("GAME 1 trimmed.mp4"));
+        assert_eq!(new_name(&clip, true), trimmed.join("GAME 1 trimmed.mp4"));
         std::fs::create_dir_all(&trimmed).unwrap();
         std::fs::write(trimmed.join("GAME 1 trimmed.mp4"), "").unwrap();
-        assert_eq!(new_name(&clip, true, false), trimmed.join("GAME 1 trimmed (2).mp4"));
+        assert_eq!(new_name(&clip, true), trimmed.join("GAME 1 trimmed (2).mp4"));
         // Cutting a clip that is already in Trimmed does not nest another Trimmed folder.
-        assert_eq!(new_name(&trimmed.join("GAME 1 trimmed.mp4"), true, false), trimmed.join("GAME 1 trimmed (2).mp4"));
+        assert_eq!(new_name(&trimmed.join("GAME 1 trimmed.mp4"), true), trimmed.join("GAME 1 trimmed (2).mp4"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
@@ -1526,17 +1375,7 @@ mod tests {
     }
 
     #[test]
-    fn vertical_crop_and_audio_mix_stay_valid() {
-        assert_eq!(vertical_size((1920, 1080)), (604, 1080));
-        assert_eq!(vertical_size((2560, 1440)), (808, 1440));
-        // 8x4 NV12 -> center-crop 4x4
-        let src: Vec<u8> = (0u8..48).collect();
-        let mut out = Vec::new();
-        crop_nv12(&src, 8, (8, 4), (4, 4), &mut out);
-        assert_eq!(out.len(), 24);
-        assert_eq!(&out[0..4], &[2, 3, 4, 5]);
-        assert_eq!(&out[16..20], &[34, 35, 36, 37]);
-        // PCM mixing clamps cleanly
+    fn audio_mix_clamps_and_scales() {
         let g = 20_000i16.to_le_bytes();
         let m = 20_000i16.to_le_bytes();
         let mixed = mix_pcm(&g, &m, 100, 100);
@@ -1570,7 +1409,7 @@ mod tests {
                 writer.write_audio(&(crate::buffer::Packet { pts, key: false, data: data.into() }, None)).unwrap();
             }
             writer.finish().unwrap();
-            export_edited(&clip, &out, 0, SECOND, 50, 100, false).unwrap();
+            export_remixed(&clip, &out, 0, SECOND, 50, 100).unwrap();
             assert!(out.exists() && std::fs::metadata(&out).unwrap().len() > 0);
             let _ = MFShutdown();
         }
@@ -1584,7 +1423,7 @@ mod tests {
         let seconds = |name: &str| (std::env::var(name).unwrap().parse::<f64>().unwrap() * SECOND as f64) as i64;
         let clip = PathBuf::from(std::env::var("CRUST_CLIP").unwrap());
         let began = std::time::Instant::now();
-        println!("made {:?} in {:?}", cut(&clip, seconds("CRUST_START"), seconds("CRUST_STOP"), false, 100, 100, false).unwrap(), began.elapsed());
+        println!("made {:?} in {:?}", cut(&clip, seconds("CRUST_START"), seconds("CRUST_STOP"), false, 100, 100).unwrap(), began.elapsed());
     }
 
     #[test]
