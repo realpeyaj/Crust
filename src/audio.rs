@@ -4,8 +4,8 @@ use crate::game::{self, Game};
 use crate::now;
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
@@ -417,6 +417,92 @@ fn id_of(device: &IMMDevice) -> Result<String> {
     }
 }
 
+/// Live microphone level meter for the Audio settings tab: captures only while open and reflects live volume and noise suppression.
+pub struct MicMeter {
+    device: String,
+    stop: Arc<AtomicBool>,
+    volume: Arc<AtomicU32>,
+    noise: Arc<AtomicU32>,
+    level: Arc<AtomicU32>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MicMeter {
+    pub fn start(device: String, volume: u32, noise: Noise) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let vol = Arc::new(AtomicU32::new(volume));
+        let ns = Arc::new(AtomicU32::new(noise as u32));
+        let level = Arc::new(AtomicU32::new(0));
+        let (s, v, n, l, wanted) = (stop.clone(), vol.clone(), ns.clone(), level.clone(), device.clone());
+        let thread = std::thread::spawn(move || {
+            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let Ok(devices) = (unsafe { CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) }) else { return };
+            let Ok((dev, id)) = find_device(&devices, eCapture, &wanted) else { return };
+            let Ok(mut cap) = Device::open(&dev, id, eCapture) else { return };
+            let mut timeline = Timeline { start: now(), frames: 0 };
+            let mut suppressor = Suppressor::new(noise_from(n.load(Ordering::Relaxed)));
+            let mut smooth = 0u32;
+            while !s.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(30));
+                let cur_noise = noise_from(n.load(Ordering::Relaxed));
+                if suppressor.level != cur_noise {
+                    suppressor = Suppressor::new(cur_noise);
+                }
+                let cur_vol = v.load(Ordering::Relaxed);
+                let mut peak = 0u32;
+                let _ = cap.read(&mut timeline, &mut |p| {
+                    let p = louder(p, cur_vol);
+                    let mut buf = p.data.to_vec();
+                    suppressor.process(&mut buf);
+                    peak = peak.max(meter_level(&buf));
+                });
+                smooth = if peak >= smooth { peak } else { smooth * 7 / 10 };
+                l.store(smooth, Ordering::Relaxed);
+            }
+        });
+        MicMeter { device, stop, volume: vol, noise: ns, level, thread: Some(thread) }
+    }
+
+    pub fn update(&self, volume: u32, noise: Noise) {
+        self.volume.store(volume, Ordering::Relaxed);
+        self.noise.store(noise as u32, Ordering::Relaxed);
+    }
+
+    pub fn level(&self) -> u32 {
+        self.level.load(Ordering::Relaxed)
+    }
+
+    pub fn device(&self) -> &str {
+        &self.device
+    }
+}
+
+impl Drop for MicMeter {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn noise_from(code: u32) -> Noise {
+    match code {
+        1 => Noise::Low,
+        2 => Noise::High,
+        _ => Noise::Off,
+    }
+}
+
+/// Maps 16-bit stereo PCM to a perceptual meter level in `0..=1000`.
+fn meter_level(pcm: &[u8]) -> u32 {
+    let peak = pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs()).max().unwrap_or(0);
+    if peak < 64 {
+        return 0;
+    }
+    ((peak as f32 / 32768.0).clamp(0.0, 1.0).sqrt() * 1000.0).round() as u32
+}
+
 pub fn microphones() -> Vec<(String, String)> {
     plugged_in(eCapture).unwrap_or_default()
 }
@@ -741,5 +827,22 @@ mod tests {
         s.process(&mut voice);
         let voice_peak = voice[voice.len() / 2..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs()).max().unwrap_or(0);
         assert!(voice_peak > 6500, "expected speech to stay clear, got peak {voice_peak}");
+    }
+
+    #[test]
+    fn mic_meter_level_reflects_signal_and_suppression() {
+        assert_eq!(meter_level(&vec![0u8; 1920]), 0);
+        let full: Vec<u8> = std::iter::repeat_n(i16::MAX.to_le_bytes(), 480).flatten().collect();
+        assert_eq!(meter_level(&full), 1000);
+        let mut quiet = vec![0u8; (RATE / 2 * BLOCK) as usize];
+        for (i, frame) in quiet.chunks_exact_mut(4).enumerate() {
+            let v = ((i as f32 * 60.0 * std::f32::consts::TAU / RATE as f32).sin() * 150.0) as i16;
+            frame[0..2].copy_from_slice(&v.to_le_bytes());
+            frame[2..4].copy_from_slice(&v.to_le_bytes());
+        }
+        let raw_level = meter_level(&quiet);
+        let mut s = Suppressor::new(Noise::High);
+        s.process(&mut quiet);
+        assert!(meter_level(&quiet[quiet.len() / 2..]) < raw_level);
     }
 }
