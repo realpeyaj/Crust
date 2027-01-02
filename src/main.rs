@@ -278,10 +278,14 @@ impl App {
         };
         self.saving("Saving replay");
         let (folder, kind) = self.place("Replay");
+        let (root, limit) = (self.config.output.clone(), self.config.max_storage_gb);
         self.write_in_background(move |window| {
             // The drive serves the game first then, and not only the CPU.
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
             let saved = mp4::save_replay(&folder, &kind, snapshot);
+            if let Ok(ref path) = saved {
+                small::enforce_storage_limit(&root, limit, Some(path));
+            }
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) };
             window.notify(match saved {
                 Ok(p) => Notice { title: "Replay saved", text: p.display().to_string(), ok: true, recording_ended: false },
@@ -305,9 +309,13 @@ impl App {
             let (sender, events) = mpsc::channel();
             self.shared.lock().unwrap().start_recording(sender);
             let (folder, kind) = self.place("Recording");
+            let (root, limit) = (self.config.output.clone(), self.config.max_storage_gb);
             self.write_in_background(move |window| {
                 window.notify(match mp4::record(&folder, &kind, events) {
                     Ok(files) => {
+                        if let Some(last) = files.last() {
+                            small::enforce_storage_limit(&root, limit, Some(last));
+                        }
                         let names: Vec<_> = files.iter().map(|p| p.display().to_string()).collect();
                         Notice {
                             title: "Recording saved",

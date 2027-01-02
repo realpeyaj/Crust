@@ -114,6 +114,44 @@ fn newest_first(mut found: Vec<(SystemTime, PathBuf, u64)>) -> Vec<(PathBuf, u64
     found.into_iter().rev().map(|f| (f.1, f.2)).collect()
 }
 
+/// Deletes the oldest clips (along with their Discord copies and separate audio files) until the folder is under `limit_bytes`.
+/// Never deletes `keep` (the clip just saved). Returns how many clips were removed.
+fn enforce_limit_bytes(folder: &Path, limit_bytes: u64, keep: Option<&Path>) -> usize {
+    if limit_bytes == 0 {
+        return 0;
+    }
+    let mut list = clips(folder);
+    let mut total: u64 = list.iter().map(|(_, s)| *s).sum();
+    let mut removed = 0;
+    while total > limit_bytes {
+        let Some((path, size)) = list.pop() else { break };
+        if keep.is_some_and(|k| k == path.as_path()) {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            let _ = std::fs::remove_file(copy_name(&path));
+            for part in mp4::part_names(&path) {
+                let _ = std::fs::remove_file(part);
+            }
+            total = total.saturating_sub(size);
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Automatically deletes the oldest clips when total clip storage exceeds `max_gb` GiB (`0` disables cleanup).
+pub fn enforce_storage_limit(folder: &Path, max_gb: u32, keep: Option<&Path>) -> usize {
+    if max_gb == 0 {
+        return 0;
+    }
+    let removed = enforce_limit_bytes(folder, max_gb as u64 * 1024 * 1024 * 1024, keep);
+    if removed > 0 {
+        crate::log(&format!("Storage limit ({max_gb} GB): removed {removed} old clip(s)"));
+    }
+    removed
+}
+
 /// Deletes copies that were not used for a day: Discord has its own by then. A copy stays if its clip is gone, because
 /// then it is all that is left, and that also leaves alone files that only happen to be named like a copy.
 pub fn clean_up(folder: &Path) {
@@ -677,5 +715,25 @@ mod tests {
         assert_eq!(data[0], 20); // where the path starts
         assert_eq!(data.len(), 20 + (8 + 2) * 2);
         assert_eq!(&data[20..24], [b'D', 0, b':', 0]);
+    }
+
+    #[test]
+    fn storage_limit_removes_oldest_clips_only() {
+        let folder = std::env::temp_dir().join(format!("crust-limit-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("GAME")).unwrap();
+        let make_clip = |name: &str, bytes: usize, hours_ago: u64| {
+            let p = folder.join(name);
+            std::fs::write(&p, vec![0u8; bytes]).unwrap();
+            let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(hours_ago * 3600)).unwrap();
+            p
+        };
+        let oldest = make_clip("GAME\\a.mp4", 600, 3);
+        let middle = make_clip("GAME\\b.mp4", 600, 2);
+        let newest = make_clip("GAME\\c.mp4", 600, 1);
+        assert_eq!(enforce_limit_bytes(&folder, 0, Some(&newest)), 0);
+        assert_eq!(enforce_limit_bytes(&folder, 1000, Some(&newest)), 2);
+        assert!(!oldest.exists() && !middle.exists() && newest.exists());
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }
