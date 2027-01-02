@@ -83,7 +83,7 @@ const PAGES: [(&str, &[Group]); 7] = [
     ("Screenshots", &[]),
     ("Audio", &[("PC", &[84, 124, 164, 226, 288]), ("Microphone", &[322, 362, 424, 464, 504]), ("Crust", &[538, 600])]),
     ("Hotkeys", &[("Clips", &[84, 124, 164, 204, 244]), ("On and off", &[278, 318, 358])]),
-    ("Settings", &[("Start", &[84, 124, 164]), ("Files", &[198, 238, 278]), ("Discord", &[312, 352, 392]), ("Performance", &[426, 466, 506]), ("Update", &[540, 580])]),
+    ("Settings", &[("Start", &[80, 118, 156]), ("Files", &[188, 226, 264, 302]), ("Discord", &[334, 372, 410]), ("Performance", &[442, 480, 518]), ("Update", &[550, 588])]),
     ("Help", &[("Found a problem?", &[84, 124, 164]), ("Support", &[198, 238, 278])]),
 ];
 const RECORDING: usize = 0;
@@ -99,8 +99,10 @@ const ALL: usize = 7;
 const CARD: i32 = 170;
 const GAP: i32 = 14;
 const CAPTION: i32 = 48;
+/// Bottom of the search/sort toolbar on the Clips and Screenshots pages.
+const CLIPS_BAR_BOTTOM: i32 = 88;
 /// Where the first row of clips starts.
-const CLIPS_TOP: i32 = 84;
+const CLIPS_TOP: i32 = 116;
 /// The size clips' pictures are made in.
 const PICTURE: (i32, i32) = (288, 162);
 /// How close to the edge the mouse resizes the window.
@@ -125,6 +127,8 @@ const PC_SOUNDS: [&str; 4] = ["Everything", "Game + Discord", "Game only", "Off"
 /// How good every picture has to look. Lower is better.
 const CONSTANT: [(u32, &str); 3] = [(28, "Constant, small"), (23, "Constant"), (19, "Constant, sharp")];
 const SEPARATE: [(Apart, &str); 3] = [(Apart::No, "Off"), (Apart::Files, "Sound files"), (Apart::Tracks, "Extra tracks")];
+const STORAGE_LIMITS: [(u32, &str); 7] = [(0, "Unlimited"), (10, "10 GB"), (25, "25 GB"), (50, "50 GB"), (100, "100 GB"), (200, "200 GB"), (500, "500 GB")];
+const CLIP_SORTS: [&str; 3] = ["Newest", "Oldest", "Largest"];
 /// In the list of sizes, where the user types one.
 const CUSTOM: &str = "Custom...";
 const RATES: [u32; 6] = [30, 50, 60, 120, 144, 240];
@@ -171,6 +175,7 @@ enum Item {
     Auto,
     Browse,
     DesktopFolder,
+    StorageLimit,
     DiscordFormat,
     Status,
     Boost,
@@ -211,6 +216,10 @@ enum Item {
     Folder,
     /// Shows only the clips of one game.
     Games,
+    /// Filters visible clips or screenshots by name.
+    ClipSearch,
+    /// Sorts visible clips or screenshots (Newest, Oldest, Largest).
+    ClipSort,
     Save,
     Cancel,
 }
@@ -218,7 +227,7 @@ enum Item {
 use Item::*;
 
 /// Every control, its page and its clickable area (left, top, right, bottom), in Tab order.
-const ITEMS: [(Item, usize, [i32; 4]); 53] = [
+const ITEMS: [(Item, usize, [i32; 4]); 56] = [
     (Page(RECORDING), ALL, [10, 64, 158, 100]),
     (Page(CLIPS), ALL, [10, 102, 158, 138]),
     (Page(SCREENSHOTS), ALL, [10, 140, 158, 176]),
@@ -252,21 +261,24 @@ const ITEMS: [(Item, usize, [i32; 4]); 53] = [
     (DiscordKey, HOTKEYS, [446, 210, 586, 238]),
     (OnOffKey, HOTKEYS, [446, 284, 586, 312]),
     (MicKey, HOTKEYS, [446, 324, 586, 352]),
-    (Startup, APP, [550, 90, 586, 118]),
-    (Auto, APP, [550, 130, 586, 158]),
-    (Browse, APP, [316, 204, 586, 232]),
-    (DesktopFolder, APP, [550, 244, 586, 272]),
-    (DiscordFormat, APP, [366, 318, 586, 346]),
-    (Status, APP, [550, 358, 586, 386]),
-    (Recorders, APP, [446, 432, 586, 460]),
-    (Boost, APP, [550, 472, 586, 500]),
-    (Update, APP, [446, 546, 586, 574]),
+    (Startup, APP, [550, 86, 586, 114]),
+    (Auto, APP, [550, 124, 586, 152]),
+    (Browse, APP, [316, 194, 586, 222]),
+    (DesktopFolder, APP, [550, 232, 586, 260]),
+    (StorageLimit, APP, [426, 270, 586, 298]),
+    (DiscordFormat, APP, [366, 340, 586, 368]),
+    (Status, APP, [550, 378, 586, 406]),
+    (Recorders, APP, [446, 448, 586, 476]),
+    (Boost, APP, [550, 486, 586, 514]),
+    (Update, APP, [446, 556, 586, 584]),
     (Report, HELP, [446, 90, 586, 118]),
     (Log, HELP, [446, 130, 586, 158]),
     (Discord, HELP, [446, 204, 586, 232]),
     (Donate, HELP, [446, 244, 586, 272]),
     (Games, CLIPS, [242, 14, 392, 42]),
     (Folder, CLIPS, [398, 14, 488, 42]),
+    (ClipSearch, CLIPS, [192, 56, 484, 82]),
+    (ClipSort, CLIPS, [492, 56, 600, 82]),
     (Save, ALL, [508, 632, 600, 664]),
     (Cancel, ALL, [420, 632, 500, 664]),
     (Minimize, ALL, [500, 10, 536, 46]),
@@ -288,6 +300,7 @@ fn about(item: Item) -> Option<&'static str> {
         Mouse => "Shows the mouse in your clips. Turn it off if the mouse disappears in an old game.",
         PcVolume => "How loud the game and other apps are in your clips. What you hear stays the same.",
         DesktopFolder => "Puts clips made without a game in a folder named Desktop, instead of loose between your game folders.",
+        StorageLimit => "Automatically deletes your oldest clips when your clips folder grows past this size.",
         DiscordFormat => "H.264 plays for almost everyone. HEVC looks sharper, but some of your friends may see no video or a frozen picture.",
         DiscordVolume => "How loud your friends are in your clips, with Game + Discord.",
         Status => "Your Discord profile shows which game you play and that Crust is on, with a picture of the game if Discord has one. Games that Crust doesn't know show as \"A game\". Only while you play.",
@@ -382,7 +395,7 @@ impl Layout {
             Games if self.shots => [l + 58, t, r + dx, b],
             Save | Cancel => [l + dx, t + dy, r + dx, b + dy],
             // These get wider.
-            Length | Bitrate | Monitor | PcDevice | MicDevice | MicVolume | PcVolume | OwnVolume | Browse | Games | DiscordVolume => [l, t, r + dx, b],
+            Length | Bitrate | Monitor | PcDevice | MicDevice | MicVolume | PcVolume | OwnVolume | Browse | Games | ClipSearch | DiscordVolume => [l, t, r + dx, b],
             _ => [l + dx, t, r + dx, b],
         }
     }
@@ -470,6 +483,7 @@ impl Draft {
                 return (all, if known { now } else { CUSTOM.into() });
             }
             MicFile => return named(SEPARATE.map(|s| s.1.into()).into()),
+            StorageLimit => return named(STORAGE_LIMITS.map(|s| s.1.into()).into()),
             Storage => return named(STORAGES.map(String::from).into()),
             Source => return named(SOURCES.map(String::from).into()),
             DiscordFormat => return named(DISCORD_FORMATS.map(String::from).into()),
@@ -511,6 +525,7 @@ impl Draft {
                 self.config.bitrate_mbps = QUALITIES.iter().find(|q| q.1 == id).map_or(self.config.bitrate_mbps, |q| q.0);
             }
             MicFile => self.config.apart = SEPARATE.iter().find(|s| s.1 == id).map_or(self.config.apart, |s| s.0),
+            StorageLimit => self.config.max_storage_gb = STORAGE_LIMITS.iter().find(|s| s.1 == id).map_or(self.config.max_storage_gb, |s| s.0),
             Resolution => {
                 let all = sizes(screens::size(&self.config.monitor));
                 self.config.video_size = all.into_iter().find(|s| size_name(*s) == id).unwrap_or(self.config.video_size);
@@ -552,6 +567,7 @@ impl Draft {
             Hevc => c.hevc = !c.hevc,
             Mouse => c.mouse = !c.mouse,
             DesktopFolder => c.desktop_folder = !c.desktop_folder,
+            StorageLimit => c.max_storage_gb = next(&STORAGE_LIMITS.map(|s| s.0), c.max_storage_gb, up),
             Storage => c.drive = up,
             DiscordFormat => c.discord_hevc = up,
             PcSound => {
@@ -625,6 +641,7 @@ impl Draft {
             Monitor if c.monitor == GAME => ANY_GAME.into(),
             Monitor => config::chosen(&c.monitor).map_or_else(|| device_name(&self.monitors, &c.monitor), |(_, name)| name.into()),
             MicFile => SEPARATE[c.apart as usize].1.into(),
+            StorageLimit => STORAGE_LIMITS.iter().find(|s| s.0 == c.max_storage_gb).map_or_else(|| format!("{} GB", c.max_storage_gb), |s| s.1.into()),
             DiscordVolume => format!("{}%", c.discord_volume),
             MicVolume => format!("{}%", c.mic_volume),
             PcVolume => format!("{}%", c.pc_volume),
@@ -874,6 +891,10 @@ struct Form {
     /// The games that have clips, and the one whose clips are shown. Empty for all of them.
     games: RefCell<Vec<String>>,
     game: RefCell<String>,
+    /// Live search query and sort order (0 = Newest, 1 = Oldest, 2 = Largest) for Clips and Screenshots.
+    clip_search: RefCell<String>,
+    searching: Cell<bool>,
+    clip_sort: Cell<usize>,
     /// Whether the recorded monitor shows HDR.
     hdr: Cell<bool>,
     /// Which clips have a Discord copy.
@@ -983,6 +1004,9 @@ pub fn open(
             clip_sizes: RefCell::default(),
             games: RefCell::default(),
             game: RefCell::default(),
+            clip_search: RefCell::default(),
+            searching: Cell::new(false),
+            clip_sort: Cell::new(0),
             hdr: Cell::default(),
             copies: RefCell::new(Vec::new()),
             others: RefCell::default(),
@@ -1515,25 +1539,44 @@ impl Painter<'_> {
         if chosen.is_none() && !clips.is_empty() {
             self.text("Select", self.at.area(Select), SMALL, if self.hover(Select) { WHITE } else { DIM }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         }
-        // Clips scroll under the header and the buttons.
-        self.fill([SIDE_WIDTH, 0, self.at.width + 1, HEADER_HEIGHT], BACK);
+        // Clips scroll under the header, search/sort bar, and the buttons.
+        self.fill([SIDE_WIDTH, 0, self.at.width + 1, CLIPS_BAR_BOTTOM], BACK);
         self.fill([SIDE_WIDTH, self.at.bottom(), self.at.width + 1, self.at.height + 1], BACK);
         let max = self.at.max_scroll(clips.len());
         if max > 0 {
-            let (top, space) = (HEADER_HEIGHT, self.at.bottom() - HEADER_HEIGHT - 6);
+            let (top, space) = (CLIPS_BAR_BOTTOM, self.at.bottom() - CLIPS_BAR_BOTTOM - 6);
             let length = (space * space / (space + max)).max(24);
             let y = top + (space - length) * self.at.scroll / max;
             self.round([self.at.width - 9, y, self.at.width - 5, y + length], 2, TRACK, true);
         }
         if clips.is_empty() {
-            let text = if shots { format!("No screenshots yet. {} takes one.", draft.label(ShotKey)) } else { format!("No clips yet. {} saves one.", draft.label(SaveKey)) };
-            self.text(&text, [LEFT, HEADER_HEIGHT, self.at.right(), self.at.bottom()], PLAIN, DIM, CENTER);
+            let searching = !self.form.clip_search.borrow().is_empty();
+            let text = if searching {
+                if shots { "No screenshots match your search.".into() } else { "No clips match your search.".into() }
+            } else if shots {
+                format!("No screenshots yet. {} takes one.", draft.label(ShotKey))
+            } else {
+                format!("No clips yet. {} saves one.", draft.label(SaveKey))
+            };
+            self.text(&text, [LEFT, CLIPS_BAR_BOTTOM, self.at.right(), self.at.bottom()], PLAIN, DIM, CENTER);
         }
         let rgb = if self.hover(Folder) { WHITE } else { ACCENT };
         self.text("Open folder", self.at.area(Folder), PLAIN, rgb, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         if self.form.can_filter() && chosen.is_none() {
             let game = self.form.game.borrow();
             self.dropdown_value(Games, if game.is_empty() { "All games" } else { &game }, true);
+        }
+        if chosen.is_none() {
+            let search_area @ [sl, st, sr, sb] = self.at.area(ClipSearch);
+            let active = self.form.searching.get();
+            let query = self.form.clip_search.borrow();
+            self.round(search_area, 6, GROUP, true);
+            self.round(search_area, 6, if active { ACCENT } else if self.hover(ClipSearch) { TRACK } else { LINE }, false);
+            let placeholder = if shots { "Search screenshots..." } else { "Search clips..." };
+            let shown = if active { format!("{query}|") } else if query.is_empty() { placeholder.into() } else { query.clone() };
+            let text_rgb = if !active && query.is_empty() { DIM } else { TEXT };
+            self.text(&shown, [sl + 10, st, sr - 10, sb], SMALL, text_rgb, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            self.dropdown_value(ClipSort, CLIP_SORTS[self.form.clip_sort.get()], true);
         }
     }
 
@@ -1775,6 +1818,7 @@ impl Painter<'_> {
                 self.recorders();
                 self.link(Browse, "Save to", &draft.config.output.display().to_string());
                 self.switch(DesktopFolder, "Own folder for desktop clips", true, draft.config.desktop_folder);
+                self.dropdown(StorageLimit, "Auto-delete oldest", true, &draft);
                 self.dropdown(DiscordFormat, "Discord copies", true, &draft);
                 let usable = !status::APP.is_empty();
                 self.switch(Status, "Discord status", usable, usable && draft.config.discord_status);
@@ -1895,7 +1939,13 @@ impl Form {
         // Screenshots have the same controls as clips.
         let page = if self.trim.borrow().is_some() { ALL } else if at.shots { CLIPS } else { page };
         let choosing = self.chosen.borrow().is_some();
-        let fixed = ITEMS.iter().filter(|(i, p, _)| (*p == page || *p == ALL) && (self.changed() || !matches!(i, Save | Cancel)) && (*i != Games || self.can_filter() && !choosing) && !(choosing && matches!(i, Save | Cancel)));
+        let fixed = ITEMS.iter().filter(|(i, p, _)| {
+            (*p == page || *p == ALL)
+                && (self.changed() || !matches!(i, Save | Cancel))
+                && (*i != Games || self.can_filter() && !choosing)
+                && (!matches!(i, ClipSearch | ClipSort) || !choosing)
+                && !(choosing && matches!(i, Save | Cancel))
+        });
         let mut items: Vec<_> = fixed.map(|(i, ..)| (*i, at.area(*i))).collect();
         if page == ALL {
             items.extend([TrimPlay, TrimStart, TrimStop, TrimBack, TrimSave].map(|i| (i, at.area(i))));
@@ -1927,7 +1977,7 @@ impl Form {
     }
 
     fn hit(&self, (x, y): (i32, i32)) -> Option<(Item, [i32; 4])> {
-        let clips = HEADER_HEIGHT..self.layout().bottom();
+        let clips = CLIPS_BAR_BOTTOM..self.layout().bottom();
         // The last one, because the icons are on top of their card.
         self.items().into_iter().rfind(|(i, [l, t, r, b])| {
             (*l..*r).contains(&x) && (*t..*b).contains(&y) && (!matches!(i, Select | Play(_) | Trim(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_)) || clips.contains(&y))
@@ -2026,6 +2076,16 @@ impl Form {
         }
     }
 
+    fn choose_sort(&self) {
+        let all: Vec<_> = CLIP_SORTS.iter().map(|s| ((*s).to_string(), (*s).to_string())).collect();
+        let current = CLIP_SORTS[self.clip_sort.get()];
+        if let Some(n) = self.pick(ClipSort, &all, current) {
+            self.clip_sort.set(n);
+            self.scroll.set(0);
+            self.look_for_clips();
+        }
+    }
+
     fn look_for_others(&self) {
         let found = others::look();
         // An app that was just opened is asked to close first, too.
@@ -2099,8 +2159,25 @@ impl Form {
         if !games.contains(&game) {
             game.clear();
         }
-        let shown = all.into_iter().filter(|c| game.is_empty() || game_of(&c.0, &output).as_ref() == Some(&*game));
-        let (clips, sizes) = shown.unzip();
+        let query = self.clip_search.borrow().trim().to_lowercase();
+        let mut shown: Vec<_> = all
+            .into_iter()
+            .filter(|(path, _)| {
+                let g = game_of(path, &output);
+                let game_ok = game.is_empty() || g.as_ref() == Some(&*game);
+                if !game_ok || query.is_empty() {
+                    return game_ok;
+                }
+                let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
+                stem.contains(&query) || g.is_some_and(|n| n.to_lowercase().contains(&query))
+            })
+            .collect();
+        match self.clip_sort.get() {
+            1 => shown.reverse(),
+            2 => shown.sort_by(|a, b| b.1.cmp(&a.1)),
+            _ => {}
+        }
+        let (clips, sizes) = shown.into_iter().unzip();
         drop(game);
         self.clips.replace(clips);
         self.clip_sizes.replace(sizes);
@@ -2303,7 +2380,7 @@ impl Form {
         let cards = (0..self.clips.borrow().len()).map(|n| at.card(n));
         let areas = cards.map(|[l, t, r, b]| {
             let bottom = b - CAPTION;
-            (px(t.max(HEADER_HEIGHT))..px(bottom.min(at.bottom())), RECT { left: px(l), top: px(t), right: px(r), bottom: px(bottom) })
+            (px(t.max(CLIPS_BAR_BOTTOM))..px(bottom.min(at.bottom())), RECT { left: px(l), top: px(t), right: px(r), bottom: px(bottom) })
         });
         areas.filter(|a| !a.0.is_empty()).collect()
     }
@@ -2320,6 +2397,9 @@ impl Form {
         self.listening.set(None);
         // What is under the mouse now, because an error or Save may appear.
         let hit = self.hit((x, y));
+        if hit.map(|h| h.0) != Some(ClipSearch) {
+            self.searching.set(false);
+        }
         if !self.finish_typing() {
             return self.redraw();
         }
@@ -2495,6 +2575,7 @@ impl Form {
             Page(n) => {
                 self.stop_trimming();
                 self.stop_choosing();
+                self.searching.set(false);
                 self.page.set(n);
                 if n == RECORDING {
                     self.look_for_monitors();
@@ -2540,8 +2621,10 @@ impl Form {
             MicDevice if !self.draft.borrow().config.mic => {}
             PcDevice if !self.draft.borrow().config.pc_sound => {}
             MicFile if !self.draft.borrow().config.mic => {}
-            Quality | Resolution | Rate | Source | Monitor | Storage | DiscordFormat | PcSound | MicDevice | PcDevice | MicFile => self.choose(item),
+            Quality | Resolution | Rate | Source | Monitor | Storage | StorageLimit | DiscordFormat | PcSound | MicDevice | PcDevice | MicFile => self.choose(item),
             Games => self.choose_game(),
+            ClipSearch => self.searching.set(true),
+            ClipSort => self.choose_sort(),
             Recorders => self.close_others(),
             Update => self.update(),
             Report => crate::report::open_page(),
@@ -2593,6 +2676,18 @@ impl Form {
     }
 
     fn type_letter(&self, letter: u32) {
+        if self.searching.get() {
+            let mut text = self.clip_search.borrow_mut();
+            match char::from_u32(letter) {
+                Some('\u{8}') => drop(text.pop()),
+                Some(c) if !c.is_control() && text.len() < 60 => text.push(c),
+                _ => return,
+            }
+            drop(text);
+            self.scroll.set(0);
+            self.look_for_clips();
+            return;
+        }
         if let Some(text) = &mut *self.typed.borrow_mut() {
             match char::from_u32(letter) {
                 Some('\u{8}') => drop(text.pop()),
@@ -2605,6 +2700,26 @@ impl Form {
     }
 
     fn key(&self, vk: VIRTUAL_KEY) {
+        if self.searching.get() {
+            match vk {
+                VK_ESCAPE => {
+                    self.searching.set(false);
+                    if !self.clip_search.borrow().is_empty() {
+                        self.clip_search.borrow_mut().clear();
+                        self.scroll.set(0);
+                        self.look_for_clips();
+                    } else {
+                        self.redraw();
+                    }
+                }
+                VK_RETURN => {
+                    self.searching.set(false);
+                    self.redraw();
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.typed.borrow().is_some() {
             match vk {
                 VK_ESCAPE => {
@@ -2652,10 +2767,10 @@ impl Form {
                     self.scroll_to(layout.scroll + by);
                 }
             }
-            (VK_LEFT | VK_RIGHT, Some(item @ (Length | Quality | Source | Monitor | Resolution | Rate | Bitrate | MicVolume | PcVolume | DiscordVolume | OwnVolume | MicDevice | PcDevice | Storage | DiscordFormat | PcSound | MicFile))) => {
+            (VK_LEFT | VK_RIGHT, Some(item @ (Length | Quality | Source | Monitor | Resolution | Rate | Bitrate | MicVolume | PcVolume | DiscordVolume | OwnVolume | MicDevice | PcDevice | Storage | StorageLimit | DiscordFormat | PcSound | MicFile))) => {
                 self.draft.borrow_mut().step(item, vk == VK_RIGHT)
             }
-            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Quality | Resolution | Storage | DiscordFormat | PcSound | Rate | Source | Monitor | MicDevice | PcDevice | Stretch | Hevc | Mouse | Mic | MicFile | DesktopFolder | Startup | Auto | Status | Boost | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | Browse | Recorders | Update | Report | Log | Discord | Donate | Play(_) | Trim(_) | TrimSave | TrimBack | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Select | SelectAll | SelectStop | DeleteSelected | Folder | Games | Cancel | Minimize | Maximize | Close | Save))) => {
+            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Quality | Resolution | Storage | StorageLimit | DiscordFormat | PcSound | Rate | Source | Monitor | MicDevice | PcDevice | Stretch | Hevc | Mouse | Mic | MicFile | DesktopFolder | Startup | Auto | Status | Boost | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | Browse | Recorders | Update | Report | Log | Discord | Donate | Play(_) | Trim(_) | TrimSave | TrimBack | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Select | SelectAll | SelectStop | DeleteSelected | Folder | Games | ClipSearch | ClipSort | Cancel | Minimize | Maximize | Close | Save))) => {
                 return self.press(item);
             }
             (VK_RETURN, _) if self.trim.borrow().is_none() => return self.save(),
@@ -3061,6 +3176,7 @@ mod tests {
             auto_on_off: false,
             output: "X:\\clips".into(),
             desktop_folder: false,
+            max_storage_gb: 0,
             window_size: (620, 684),
         })
     }
@@ -3279,7 +3395,7 @@ mod tests {
                     assert!(apart || r <= l2 || r2 <= l || b <= t2 || b2 <= t, "{a:?} overlaps {c:?} at {width}x{height}");
                 }
             }
-            for (i, page, [l, t, r, b]) in items.iter().filter(|i| i.1 < ALL && !matches!(i.0, Folder | Games)) {
+            for (i, page, [l, t, r, b]) in items.iter().filter(|i| i.1 < ALL && !matches!(i.0, Folder | Games | ClipSearch | ClipSort)) {
                 let inside = PAGES[*page].1.iter().any(|(_, rows)| rows.windows(2).any(|w| w[0] < *t && *b < w[1]));
                 assert!(inside && *l >= LEFT + INSET && *r <= at.right() - INSET, "{i:?} is not in a row");
             }
