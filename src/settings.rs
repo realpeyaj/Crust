@@ -2633,6 +2633,7 @@ impl Form {
             if item == TrimGameVol {
                 t.game_volume = vol;
                 t.game_muted = false;
+                t.sync_preview_volume();
             } else {
                 t.mic_volume = vol;
                 t.mic_muted = false;
@@ -2821,6 +2822,7 @@ impl Form {
             TrimGameMute => {
                 if let Some(t) = &mut *self.trim.borrow_mut() {
                     t.game_muted = !t.game_muted;
+                    t.sync_preview_volume();
                 }
             }
             TrimMicMute => {
