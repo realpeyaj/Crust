@@ -973,7 +973,7 @@ fn start() -> std::result::Result<(), String> {
     }
     if arguments.first().is_some_and(|a| a == "trim") {
         let config = config::load(&config::file(&app_folder()), false)?;
-        trim::run(&arguments[1..], config.own_volume);
+        trim::run(&arguments[1..], config.own_volume, config.trimmed_folder);
         return Ok(());
     }
     let on = arguments.first().is_none_or(|a| a != "off");

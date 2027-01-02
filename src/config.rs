@@ -88,6 +88,8 @@ pub struct Config {
     pub output: PathBuf,
     /// Clips made without a game go in a folder of their own, like those of a game.
     pub desktop_folder: bool,
+    /// Trimmed clips go in a Trimmed folder of their own, separate from raw clips.
+    pub trimmed_folder: bool,
     /// How big the settings window is. The window itself keeps it inside the screen.
     pub window_size: (u32, u32),
 }
@@ -255,6 +257,7 @@ fn defaults(base: &Path) -> Config {
         auto_on_off: false,
         output: base.join("Recordings"),
         desktop_folder: false,
+        trimmed_folder: false,
         window_size: (620, 684),
     }
 }
@@ -271,7 +274,7 @@ fn to_text(c: &Config, base: &Path) -> String {
     format!(
         "# Written by the settings window. Right-click the Crust icon near the clock, then Settings.\n\
          replay_seconds = {}\nbitrate_mbps = {}\nconstant_quality = {}\nfps = {}\nmonitor = {}\nvideo_size = {size}\nstretch = {}\nhevc = {}\ndiscord_copy = {}\nmouse = {}\nreplay_in = {}\npc_sound = {}\ngame_sound_only = {}\ndiscord_sound = {}\ndiscord_volume = {}\ndiscord_status = {}\noutput_device = {}\npc_volume = {}\nmic = {}\nmic_muted = {}\nmic_volume = {}\nmic_device = {}\nmic_own_file = {}\ncrust_volume = {}\n\
-         save_replay_key = {}\nrecord_key = {}\non_off_key = {}\ndiscord_copy_key = {}\nmic_key = {}\nscreenshot_key = {}\nstart_with_windows = {}\nstart_turned_on = {}\nauto_on_off = {}\ngo_first_when_busy = {}\ngpu = {}\noutput_folder = {}\ndesktop_folder = {}\nsettings_window_size = {}x{}\n",
+         save_replay_key = {}\nrecord_key = {}\non_off_key = {}\ndiscord_copy_key = {}\nmic_key = {}\nscreenshot_key = {}\nstart_with_windows = {}\nstart_turned_on = {}\nauto_on_off = {}\ngo_first_when_busy = {}\ngpu = {}\noutput_folder = {}\ndesktop_folder = {}\ntrimmed_folder = {}\nsettings_window_size = {}x{}\n",
         c.replay_seconds,
         c.bitrate_mbps,
         c.quality,
@@ -316,6 +319,7 @@ fn to_text(c: &Config, base: &Path) -> String {
         },
         output.display(),
         if c.desktop_folder { "on" } else { "off" },
+        if c.trimmed_folder { "on" } else { "off" },
         c.window_size.0,
         c.window_size.1
     )
@@ -409,6 +413,7 @@ fn parse(text: &str, base: &Path) -> Result<Config, String> {
             "start_with_windows" => c.autostart = switch()?,
             "start_turned_on" => c.autostart_on = switch()?,
             "desktop_folder" => c.desktop_folder = switch()?,
+            "trimmed_folder" => c.trimmed_folder = switch()?,
             "auto_on_off" => c.auto_on_off = switch()?,
             "output_folder" if !value.is_empty() => c.output = base.join(value),
             "settings_window_size" => {
@@ -509,6 +514,7 @@ mod tests {
         c.pc_volume = 150;
         c.autostart_on = true;
         c.desktop_folder = true;
+        c.trimmed_folder = true;
         c.mic = true;
         c.mic_muted = true;
         c.mic_volume = 250;

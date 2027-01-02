@@ -30,6 +30,8 @@ use windows::core::{BSTR, Error, GUID, HRESULT, HSTRING, Interface, Result, impl
 
 /// Added to the name of the clip.
 pub const MARK: &str = " trimmed";
+/// Subfolder for trimmed clips when kept apart from raw ones.
+pub const FOLDER: &str = "Trimmed";
 /// The shortest clip that can be made.
 pub const SHORTEST: i64 = SECOND;
 /// Pictures are at least this wide, or as wide as they are shown in a bigger window.
@@ -690,17 +692,23 @@ unsafe fn watch(clip: &Path, widest: u32, asked: &Receiver<Ask>) -> Result<()> {
     }
 }
 
-/// The name for a cut clip, next to the one it comes from.
-fn new_name(clip: &Path) -> PathBuf {
+/// The name for a cut clip, next to the one it comes from or in a Trimmed subfolder when `own_folder` is on.
+fn new_name(clip: &Path, own_folder: bool) -> PathBuf {
     let stem = clip.file_stem().unwrap_or_default().to_string_lossy();
     // Cut again: the mark is there already.
     let stem = stem.split_once(MARK).map_or(&*stem, |(before, _)| before);
-    let name = |end: &str| clip.with_file_name(format!("{stem}{MARK}{end}.mp4"));
+    let parent = clip.parent().unwrap_or(Path::new("."));
+    let folder = if own_folder && !parent.file_name().is_some_and(|n| n.eq_ignore_ascii_case(FOLDER)) {
+        parent.join(FOLDER)
+    } else {
+        parent.to_path_buf()
+    };
+    let name = |end: &str| folder.join(format!("{stem}{MARK}{end}.mp4"));
     std::iter::once(name("")).chain((2..).map(|n| name(&format!(" ({n})")))).find(|p| !p.exists()).unwrap()
 }
 
 /// Makes a new clip of a part of another one, and tells about it. `volume` is for Crust's own sounds.
-pub fn run(arguments: &[String], volume: u32) {
+pub fn run(arguments: &[String], volume: u32, own_folder: bool) {
     let [start, stop, clip] = arguments else { return };
     let (Ok(start), Ok(stop)) = (start.parse(), stop.parse()) else { return };
     let clip = Path::new(clip);
@@ -714,7 +722,7 @@ pub fn run(arguments: &[String], volume: u32) {
     if playing || std::fs::metadata(clip).is_ok_and(|m| m.len() > 500_000_000) {
         toast::show(if playing { "Trimming your clip|Slower while you play" } else { "Trimming your clip" }, Look::On, None);
     }
-    let made = cut(clip, start, stop);
+    let made = cut(clip, start, stop, own_folder);
     let _ = unsafe { SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_END) };
     let (text, look, notes) = match &made {
         Ok(_) => ("Trimmed clip saved", Look::On, sound::SAVED),
@@ -734,9 +742,12 @@ pub fn run(arguments: &[String], volume: u32) {
     let _ = toast.join();
 }
 
-fn cut(clip: &Path, start: i64, stop: i64) -> std::result::Result<PathBuf, String> {
+fn cut(clip: &Path, start: i64, stop: i64, own_folder: bool) -> std::result::Result<PathBuf, String> {
+    let to = new_name(clip, own_folder);
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| e.message().to_string())? };
-    let to = new_name(clip);
     let result = cut_file(clip, &to, start, stop, None).map(|from| {
         for (old, new) in mp4::part_names(clip).iter().zip(mp4::part_names(&to)).filter(|(old, _)| old.exists()) {
             // The clip itself matters more.
@@ -879,11 +890,18 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("crust-trim-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let clip = folder.join("GAME 1.mp4");
-        assert_eq!(new_name(&clip), folder.join("GAME 1 trimmed.mp4"));
+        assert_eq!(new_name(&clip, false), folder.join("GAME 1 trimmed.mp4"));
         std::fs::write(folder.join("GAME 1 trimmed.mp4"), "").unwrap();
-        for from in [clip, folder.join("GAME 1 trimmed.mp4"), folder.join("GAME 1 trimmed (2).mp4")] {
-            assert_eq!(new_name(&from), folder.join("GAME 1 trimmed (2).mp4"));
+        for from in [&clip, &folder.join("GAME 1 trimmed.mp4"), &folder.join("GAME 1 trimmed (2).mp4")] {
+            assert_eq!(new_name(from, false), folder.join("GAME 1 trimmed (2).mp4"));
         }
+        let trimmed = folder.join(FOLDER);
+        assert_eq!(new_name(&clip, true), trimmed.join("GAME 1 trimmed.mp4"));
+        std::fs::create_dir_all(&trimmed).unwrap();
+        std::fs::write(trimmed.join("GAME 1 trimmed.mp4"), "").unwrap();
+        assert_eq!(new_name(&clip, true), trimmed.join("GAME 1 trimmed (2).mp4"));
+        // Cutting a clip that is already in Trimmed does not nest another Trimmed folder.
+        assert_eq!(new_name(&trimmed.join("GAME 1 trimmed.mp4"), true), trimmed.join("GAME 1 trimmed (2).mp4"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
@@ -903,7 +921,7 @@ mod tests {
         let seconds = |name: &str| (std::env::var(name).unwrap().parse::<f64>().unwrap() * SECOND as f64) as i64;
         let clip = PathBuf::from(std::env::var("CRUST_CLIP").unwrap());
         let began = std::time::Instant::now();
-        println!("made {:?} in {:?}", cut(&clip, seconds("CRUST_START"), seconds("CRUST_STOP")).unwrap(), began.elapsed());
+        println!("made {:?} in {:?}", cut(&clip, seconds("CRUST_START"), seconds("CRUST_STOP"), false).unwrap(), began.elapsed());
     }
 
     #[test]

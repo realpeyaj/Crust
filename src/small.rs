@@ -67,14 +67,14 @@ pub fn run(folder: &Path, volume: u32, hevc: bool, gpu: GpuMode, clip: Option<Pa
     let _ = toast.join();
 }
 
-/// Every file of a kind in the folder and the folders of the games in it, with the time it was last written.
+/// Every file of a kind in the folder, the folders of the games in it, and their Trimmed subfolders, with the time it was last written.
 fn files(folder: &Path, kind: &str) -> Vec<(SystemTime, PathBuf, u64)> {
-    fn look(folder: &Path, kind: &str, deeper: bool, found: &mut Vec<(SystemTime, PathBuf, u64)>) {
+    fn look(folder: &Path, kind: &str, depth: u8, found: &mut Vec<(SystemTime, PathBuf, u64)>) {
         for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
             let (path, Ok(info)) = (entry.path(), entry.metadata()) else { continue };
             if info.is_dir() {
-                if deeper {
-                    look(&path, kind, false, found);
+                if depth == 2 || (depth == 1 && path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(crate::trim::FOLDER))) {
+                    look(&path, kind, depth - 1, found);
                 }
             } else if let (true, Ok(time)) = (path.extension().is_some_and(|e| e.eq_ignore_ascii_case(kind)), info.modified()) {
                 found.push((time, path, info.len()));
@@ -82,7 +82,7 @@ fn files(folder: &Path, kind: &str) -> Vec<(SystemTime, PathBuf, u64)> {
         }
     }
     let mut found = Vec::new();
-    look(folder, kind, true, &mut found);
+    look(folder, kind, 2, &mut found);
     found
 }
 
@@ -596,13 +596,13 @@ mod tests {
     #[test]
     fn newest_clip_is_never_a_copy() {
         let folder = std::env::temp_dir().join(format!("crust-small-{}", std::process::id()));
-        std::fs::create_dir_all(folder.join("GAME")).unwrap();
+        std::fs::create_dir_all(folder.join("GAME\\Trimmed")).unwrap();
         assert_eq!(newest(&folder), None);
-        for name in ["old.mp4", "GAME\\new.mp4", "GAME\\new Discord.mp4", "note.txt"] {
+        for name in ["old.mp4", "GAME\\new.mp4", "GAME\\Trimmed\\new trimmed.mp4", "GAME\\Trimmed\\new trimmed Discord.mp4", "note.txt"] {
             std::fs::write(folder.join(name), "x").unwrap();
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(newest(&folder), Some(folder.join("GAME\\new.mp4")));
+        assert_eq!(newest(&folder), Some(folder.join("GAME\\Trimmed\\new trimmed.mp4")));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

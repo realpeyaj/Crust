@@ -88,7 +88,7 @@ const PAGES: [(&str, &[Group]); 7] = [
     ("Screenshots", &[]),
     ("Audio", &[("PC", &[84, 124, 164, 226, 288]), ("Microphone", &[322, 362, 424, 464, 504]), ("Crust", &[538, 600])]),
     ("Hotkeys", &[("Clips", &[84, 124, 164, 204, 244]), ("On and off", &[278, 318, 358])]),
-    ("Settings", &[("Start", &[84, 124, 164]), ("Files", &[198, 238, 278]), ("Discord", &[312, 352, 392]), ("Performance", &[426, 466, 506, 546]), ("Update", &[580, 620])]),
+    ("Settings", &[("Start", &[78, 114, 150]), ("Files", &[178, 214, 250, 286]), ("Discord", &[314, 350, 386]), ("Performance", &[414, 450, 486, 522]), ("Update", &[550, 586])]),
     ("Help", &[("Found a problem?", &[84, 124, 164]), ("Support", &[198, 238, 278])]),
 ];
 const RECORDING: usize = 0;
@@ -177,6 +177,7 @@ enum Item {
     Auto,
     Browse,
     DesktopFolder,
+    TrimmedFolder,
     DiscordFormat,
     Status,
     Boost,
@@ -225,7 +226,7 @@ enum Item {
 use Item::*;
 
 /// Every control, its page and its clickable area (left, top, right, bottom), in Tab order.
-const ITEMS: [(Item, usize, [i32; 4]); 54] = [
+const ITEMS: [(Item, usize, [i32; 4]); 55] = [
     (Page(RECORDING), ALL, [10, 64, 158, 100]),
     (Page(CLIPS), ALL, [10, 102, 158, 138]),
     (Page(SCREENSHOTS), ALL, [10, 140, 158, 176]),
@@ -259,16 +260,17 @@ const ITEMS: [(Item, usize, [i32; 4]); 54] = [
     (DiscordKey, HOTKEYS, [446, 210, 586, 238]),
     (OnOffKey, HOTKEYS, [446, 284, 586, 312]),
     (MicKey, HOTKEYS, [446, 324, 586, 352]),
-    (Startup, APP, [550, 90, 586, 118]),
-    (Auto, APP, [550, 130, 586, 158]),
-    (Browse, APP, [316, 204, 586, 232]),
-    (DesktopFolder, APP, [550, 244, 586, 272]),
+    (Startup, APP, [550, 82, 586, 110]),
+    (Auto, APP, [550, 118, 586, 146]),
+    (Browse, APP, [316, 182, 586, 210]),
+    (DesktopFolder, APP, [550, 218, 586, 246]),
+    (TrimmedFolder, APP, [550, 254, 586, 282]),
     (DiscordFormat, APP, [366, 318, 586, 346]),
-    (Status, APP, [550, 358, 586, 386]),
-    (Recorders, APP, [446, 432, 586, 460]),
-    (Boost, APP, [550, 472, 586, 500]),
-    (Gpu, APP, [386, 512, 586, 540]),
-    (Update, APP, [446, 586, 586, 614]),
+    (Status, APP, [550, 354, 586, 382]),
+    (Recorders, APP, [446, 418, 586, 446]),
+    (Boost, APP, [550, 454, 586, 482]),
+    (Gpu, APP, [386, 490, 586, 518]),
+    (Update, APP, [446, 554, 586, 582]),
     (Report, HELP, [446, 90, 586, 118]),
     (Log, HELP, [446, 130, 586, 158]),
     (Discord, HELP, [446, 204, 586, 232]),
@@ -296,6 +298,7 @@ fn about(item: Item) -> Option<&'static str> {
         Mouse => "Shows the mouse in your clips. Turn it off if the mouse disappears in an old game.",
         PcVolume => "How loud the game and other apps are in your clips. What you hear stays the same.",
         DesktopFolder => "Puts clips made without a game in a folder named Desktop, instead of loose between your game folders.",
+        TrimmedFolder => "Puts trimmed clips in a folder named Trimmed, separate from your raw clips.",
         DiscordFormat => "H.264 plays for almost everyone. HEVC looks sharper, but some of your friends may see no video or a frozen picture.",
         DiscordVolume => "How loud your friends are in your clips, with Game + Discord.",
         Status => "Your Discord profile shows which game you play and that Crust is on, with a picture of the game if Discord has one. Games that Crust doesn't know show as \"A game\". Only while you play.",
@@ -580,6 +583,7 @@ impl Draft {
             Hevc => c.hevc = !c.hevc,
             Mouse => c.mouse = !c.mouse,
             DesktopFolder => c.desktop_folder = !c.desktop_folder,
+            TrimmedFolder => c.trimmed_folder = !c.trimmed_folder,
             Storage => c.drive = up,
             DiscordFormat => c.discord_hevc = up,
             PcSound => {
@@ -732,8 +736,9 @@ fn name_and_time(name: &str, today: (i32, i32, i32)) -> Option<(&str, String)> {
 
 /// The game of a clip has a folder of its own in the folder for clips.
 fn game_of(clip: &Path, folder: &Path) -> Option<String> {
-    let game = clip.strip_prefix(folder).ok()?.parent()?.to_string_lossy().into_owned();
-    (!game.is_empty()).then_some(game)
+    let parent = clip.strip_prefix(folder).ok()?.parent()?;
+    let first = parent.components().next()?.as_os_str().to_string_lossy();
+    (!first.is_empty() && !first.eq_ignore_ascii_case(trim::FOLDER)).then(|| first.into_owned())
 }
 
 /// The size of a file, counted like Windows does in its folders.
@@ -2208,6 +2213,7 @@ impl Painter<'_> {
                 self.recorders();
                 self.link(Browse, "Save to", &draft.config.output.display().to_string());
                 self.switch(DesktopFolder, "Own folder for desktop clips", true, draft.config.desktop_folder);
+                self.switch(TrimmedFolder, "Own folder for trimmed clips", true, draft.config.trimmed_folder);
                 self.dropdown(DiscordFormat, "Discord copies", true, &draft);
                 let usable = !status::APP.is_empty();
                 self.switch(Status, "Discord status", usable, usable && draft.config.discord_status);
@@ -3143,7 +3149,7 @@ impl Form {
             (VK_LEFT | VK_RIGHT, Some(item @ (Length | Quality | Source | Monitor | Resolution | Rate | Bitrate | MicVolume | PcVolume | DiscordVolume | OwnVolume | MicDevice | PcDevice | Storage | DiscordFormat | Gpu | PcSound | MicFile))) => {
                 self.draft.borrow_mut().step(item, vk == VK_RIGHT)
             }
-            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Quality | Resolution | Storage | DiscordFormat | Gpu | PcSound | Rate | Source | Monitor | MicDevice | PcDevice | Stretch | Hevc | Mouse | Mic | MicFile | DesktopFolder | Startup | Auto | Status | Boost | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | Browse | Recorders | Update | Report | Log | Discord | Donate | Play(_) | Trim(_) | TrimSave | TrimBack | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Select | SelectAll | SelectStop | DeleteSelected | Folder | Games | Cancel | Minimize | Maximize | Close | Save))) => {
+            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Quality | Resolution | Storage | DiscordFormat | Gpu | PcSound | Rate | Source | Monitor | MicDevice | PcDevice | Stretch | Hevc | Mouse | Mic | MicFile | DesktopFolder | TrimmedFolder | Startup | Auto | Status | Boost | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | Browse | Recorders | Update | Report | Log | Discord | Donate | Play(_) | Trim(_) | TrimSave | TrimBack | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Select | SelectAll | SelectStop | DeleteSelected | Folder | Games | Cancel | Minimize | Maximize | Close | Save))) => {
                 return self.press(item);
             }
             (VK_RETURN, _) if self.trim.borrow().is_none() => return self.save(),
@@ -3461,6 +3467,8 @@ mod tests {
     fn clips_have_a_game_and_a_size() {
         let folder = Path::new("D:\\Clips");
         assert_eq!(game_of(Path::new("D:\\Clips\\VALORANT\\a.mp4"), folder), Some("VALORANT".into()));
+        assert_eq!(game_of(Path::new("D:\\Clips\\VALORANT\\Trimmed\\a trimmed.mp4"), folder), Some("VALORANT".into()));
+        assert_eq!(game_of(Path::new("D:\\Clips\\Trimmed\\a trimmed.mp4"), folder), None);
         assert_eq!(game_of(Path::new("D:\\Clips\\a.mp4"), folder), None);
         assert_eq!([300_000, 50 << 20, 1500 << 20].map(file_size), ["1 MB", "50 MB", "1.5 GB"]);
     }
@@ -3568,6 +3576,7 @@ mod tests {
             auto_on_off: false,
             output: "X:\\clips".into(),
             desktop_folder: false,
+            trimmed_folder: false,
             window_size: (620, 684),
         })
     }
