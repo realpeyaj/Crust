@@ -40,6 +40,8 @@ pub const WM_TRIMMED: u32 = WM_APP + 1;
 pub const WM_PLAYS: u32 = WM_APP + 8;
 /// The timer that looks whether other recorders closed.
 const CLOSED: usize = 2;
+/// The timer that refreshes the live microphone level meter while on the Audio page.
+const MIC_METER: usize = 4;
 
 // Colours as 0xRRGGBB.
 const BACK: u32 = 0x111113;
@@ -888,6 +890,8 @@ struct Form {
     copies: RefCell<Vec<bool>>,
     others: RefCell<Others>,
     closing: Cell<Closing>,
+    /// Live microphone level meter active only while on the Audio page with Mic enabled.
+    mic_meter: RefCell<Option<crate::audio::MicMeter>>,
     /// Changed by the thread that downloads, with what went wrong.
     news: Arc<Mutex<(News, String)>>,
     on_active: Box<dyn Fn(bool)>,
@@ -995,6 +999,7 @@ pub fn open(
             copies: RefCell::new(Vec::new()),
             others: RefCell::default(),
             closing: Cell::default(),
+            mic_meter: RefCell::default(),
             news: Arc::new(Mutex::new((News::Unknown, String::new()))),
             on_active: Box::new(on_active),
             on_done: Box::new(on_done),
@@ -1769,6 +1774,17 @@ impl Painter<'_> {
                 self.switch(Mic, if muted { "Record microphone (off by hotkey)" } else { "Record microphone" }, true, draft.config.mic);
                 self.dropdown(MicFile, "Separate audio", draft.config.mic, &draft);
                 self.dropdown(MicNoise, "Noise suppression", draft.config.mic, &draft);
+                if draft.config.mic {
+                    let level = self.form.mic_meter.borrow().as_ref().map_or(0, |m| m.level());
+                    self.text("Test", [right - 208, 276, right - 166, 296], SMALL, DIM, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                    let bar = [right - 160, 283, right - 2, 291];
+                    self.round(bar, 4, TRACK, true);
+                    let fill_w = ((bar[2] - bar[0]) as u32 * level.min(1000) / 1000) as i32;
+                    if fill_w >= 4 {
+                        let rgb = if level > 920 { ERROR } else if level > 700 { 0xF5A623 } else { 0x26A69A };
+                        self.round([bar[0], bar[1], bar[0] + fill_w, bar[3]], 4, rgb, true);
+                    }
+                }
                 self.slider(OwnVolume, "Notification sounds", &draft, None);
             }
             HOTKEYS => {
@@ -1972,6 +1988,40 @@ impl Form {
     fn look_for_sound_devices(&self) {
         let mut draft = self.draft.borrow_mut();
         (draft.microphones, draft.outputs) = (crate::audio::microphones(), crate::audio::outputs());
+        drop(draft);
+        self.sync_mic_meter();
+    }
+
+    /// Starts, updates, or stops the live microphone test meter so it never runs outside the Audio page.
+    fn sync_mic_meter(&self) {
+        let (want, device, vol, noise) = {
+            let c = &self.draft.borrow().config;
+            (self.page.get() == SOUND && c.mic, c.mic_device.clone(), c.mic_volume, c.mic_noise)
+        };
+        let mut meter = self.mic_meter.borrow_mut();
+        if !want {
+            if meter.take().is_some() {
+                let _ = unsafe { KillTimer(Some(self.window), MIC_METER) };
+            }
+            return;
+        }
+        if let Some(m) = meter.as_ref()
+            && m.device() == device
+        {
+            m.update(vol, noise);
+            return;
+        }
+        *meter = Some(crate::audio::MicMeter::start(device, vol, noise));
+        unsafe { SetTimer(Some(self.window), MIC_METER, 50, None) };
+    }
+
+    fn redraw_mic_meter(&self) {
+        if self.page.get() != SOUND || !self.draft.borrow().config.mic {
+            return;
+        }
+        let r = self.layout().right();
+        let [left, top, right, bottom] = [r - 164, 278, r, 296].map(|n| n * self.dpi.get() / 96);
+        let _ = unsafe { InvalidateRect(Some(self.window), Some(&RECT { left, top, right, bottom }), false) };
     }
 
     fn look_for_monitors(&self) {
@@ -2376,6 +2426,9 @@ impl Form {
         if let Some(item) = self.dragging.get() {
             let track = self.layout().track(item);
             self.draft.borrow_mut().slide(item, x, track);
+            if item == MicVolume {
+                self.sync_mic_meter();
+            }
             return self.redraw();
         }
         let hover = self.hit((x, y)).map(|h| h.0);
@@ -2565,6 +2618,7 @@ impl Form {
             }
             _ => self.draft.borrow_mut().step(item, true),
         }
+        self.sync_mic_meter();
         self.redraw();
     }
 
@@ -2663,7 +2717,8 @@ impl Form {
                 }
             }
             (VK_LEFT | VK_RIGHT, Some(item @ (Length | Quality | Source | Monitor | Resolution | Rate | Bitrate | MicVolume | PcVolume | DiscordVolume | OwnVolume | MicDevice | PcDevice | Storage | DiscordFormat | PcSound | MicFile | MicNoise))) => {
-                self.draft.borrow_mut().step(item, vk == VK_RIGHT)
+                self.draft.borrow_mut().step(item, vk == VK_RIGHT);
+                self.sync_mic_meter();
             }
             (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Quality | Resolution | Storage | DiscordFormat | PcSound | Rate | Source | Monitor | MicDevice | PcDevice | Stretch | Hevc | Mouse | Mic | MicFile | MicNoise | DesktopFolder | Startup | Auto | Status | Boost | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | Browse | Recorders | Update | Report | Log | Discord | Donate | Play(_) | Trim(_) | TrimSave | TrimBack | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Select | SelectAll | SelectStop | DeleteSelected | Folder | Games | Cancel | Minimize | Maximize | Close | Save))) => {
                 return self.press(item);
@@ -2785,6 +2840,9 @@ impl Form {
     }
 
     fn close(&self) {
+        if self.mic_meter.borrow_mut().take().is_some() {
+            let _ = unsafe { KillTimer(Some(self.window), MIC_METER) };
+        }
         // Only the size, so everything else in the file stays as it was.
         if let Ok(mut c) = config::load(&self.file, false) {
             if let Some(size) = self.new_size(&c) {
@@ -2874,6 +2932,7 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
             f.others_closed();
             f.redraw();
         }
+        WM_TIMER if wparam.0 == MIC_METER => f.redraw_mic_meter(),
         WM_TIMER => {
             let _ = unsafe { KillTimer(Some(window), 1) };
             f.resting.set((f.resting.get().0, true));
