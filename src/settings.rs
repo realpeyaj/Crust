@@ -2442,7 +2442,7 @@ impl Painter<'_> {
                 self.dropdown(Storage, "Keep replay in", true, &draft);
                 self.text("For replays and recordings", [LEFT + 100, 366, right - 2, 386], SMALL, TEXT, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
                 if self.form.hdr.get() {
-                    self.text("HDR is on, so colors may look wrong", [LEFT + 100, 212, right - 2, 232], SMALL, ERROR, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                    self.text("HDR is on, auto-adjusted to SDR", [LEFT + 100, 212, right - 2, 232], SMALL, DIM, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
                 }
                 self.slider(Bitrate, if draft.config.quality > 0 { "Highest bit rate" } else { "Bit rate" }, &draft, None);
                 self.dropdown(Quality, "Quality", true, &draft);

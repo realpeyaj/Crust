@@ -195,10 +195,53 @@ pub fn card_for(monitor: HMONITOR, mode: GpuMode, battery: bool) -> Option<IDXGI
     preferred_card(monitor)
 }
 
-/// Whether a monitor shows HDR now. Clips don't have it.
-pub fn is_hdr(wanted: &str) -> bool {
-    let output = card(find(wanted).0).and_then(|c| c.2.cast::<IDXGIOutput6>().ok());
+/// Whether a monitor shows HDR now.
+pub fn monitor_hdr(monitor: HMONITOR) -> bool {
+    let output = card(monitor).and_then(|c| c.2.cast::<IDXGIOutput6>().ok());
     output.and_then(|o| unsafe { o.GetDesc1() }.ok()).is_some_and(|d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+}
+
+/// Whether the chosen monitor shows HDR now.
+pub fn is_hdr(wanted: &str) -> bool {
+    monitor_hdr(find(wanted).0)
+}
+
+/// The monitor's Windows SDR content brightness multiplier in scRGB (where 1.0 = 80 nits, default 2.5 = 200 nits).
+pub fn sdr_white(monitor: HMONITOR) -> f32 {
+    unsafe {
+        let mut about = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(monitor, &mut about).as_bool() {
+            return 2.5;
+        }
+        let corner = POINT { x: about.rcMonitor.left, y: about.rcMonitor.top };
+        let (mut paths, mut modes) = (0, 0);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes) != ERROR_SUCCESS {
+            return 2.5;
+        }
+        let mut path = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
+        let mut mode = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
+        if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut paths, path.as_mut_ptr(), &mut modes, mode.as_mut_ptr(), None) != ERROR_SUCCESS {
+            return 2.5;
+        }
+        for p in &path[..paths as usize] {
+            let Some(source) = mode.get(p.sourceInfo.Anonymous.modeInfoIdx as usize) else { continue };
+            let pos = source.Anonymous.sourceMode.position;
+            if pos.x != corner.x || pos.y != corner.y {
+                continue;
+            }
+            let mut level = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
+            level.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                size: size_of_val(&level) as u32,
+                adapterId: p.targetInfo.adapterId,
+                id: p.targetInfo.id,
+            };
+            if DisplayConfigGetDeviceInfo(&mut level.header) == 0 && level.SDRWhiteLevel > 0 {
+                return (level.SDRWhiteLevel as f32 / 1000.0).clamp(1.0, 12.0);
+            }
+        }
+        2.5
+    }
 }
 
 /// Makes the windows sharp on every monitor. Windows 10 before version 1703 only knows one scale for all of them.

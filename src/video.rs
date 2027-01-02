@@ -17,7 +17,7 @@ use windows::Graphics::SizeInt32;
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
+use windows::Win32::Graphics::Direct3D::{D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIAdapter1, IDXGIDevice};
@@ -27,7 +27,7 @@ use windows::Win32::System::WinRT::Direct3D11::*;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetSystemMetrics, IsIconic, SM_CMONITORS};
 use windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus;
-use windows::core::{Error, Interface, Result, factory};
+use windows::core::{Error, Interface, Result, factory, s};
 
 /// What to do with the next picture, when a screenshot is wanted. Runs on its own thread.
 pub static SHOT: Mutex<Option<Box<dyn FnOnce(Result<Shot>) + Send>>> = Mutex::new(None);
@@ -100,6 +100,7 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool, played: &mut Opt
         let whole = window.is_some() && fills_monitor(*played);
         let only = window.filter(|_| !whole);
         let (monitor, screen) = if screens_before.1 == 0 && !config.monitor.is_empty() { (screens_before.0, screens::rate(screens_before.0)) } else { screens::find(&config.monitor) };
+        let hdr_before = screens::monitor_hdr(monitor);
         let fps = config.fps.unwrap_or_else(|| screen.clamp(10, 240) as u32);
         let rates = (fps, screen);
         let battery = screens::on_battery();
@@ -226,7 +227,7 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool, played: &mut Opt
                 if config.fps.is_none() && screens::rate(monitor) != screen {
                     return Ok(());
                 }
-                if screens_now(config, played) != screens_before {
+                if screens_now(config, played) != screens_before || screens::monitor_hdr(monitor) != hdr_before {
                     return Ok(());
                 }
                 if let Some(w) = window {
@@ -536,7 +537,96 @@ impl Source {
     }
 }
 
+/// Converts linear scRGB HDR (`R16G16B16A16_FLOAT`) to sRGB SDR (`B8G8R8A8_UNORM`) on the GPU.
+/// Keeps SDR levels 1:1 (scaled by Windows' SDR brightness slider) and smoothly rolls off HDR highlights.
+const HDR_SHADER: &str = "
+Texture2D<float4> src : register(t0);
+float4 corner(uint n : SV_VertexID) : SV_Position {
+    return float4(n == 1 ? 3 : -1, n == 2 ? -3 : 1, 0, 1);
+}
+float3 to_srgb(float3 c) {
+    c = saturate(c);
+    return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+float4 pixel(float4 p : SV_Position) : SV_Target {
+    float3 c = max(src.Load(int3(p.xy, 0)).rgb, 0.0) / SDR_WHITE;
+    float l = dot(c, float3(0.2126, 0.7152, 0.0722));
+    if (l > 0.85) {
+        float x = l - 0.85;
+        float t = 0.85 + 0.15 * (x / (x + 0.15));
+        c *= t / l;
+    }
+    return float4(to_srgb(c), 1.0);
+}";
+
+struct ToneMapper {
+    output: ID3D11Texture2D,
+    target: ID3D11RenderTargetView,
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    viewport: D3D11_VIEWPORT,
+    views: Vec<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
+}
+
+impl ToneMapper {
+    fn new(device: &ID3D11Device, width: u32, height: u32, sdr_white: f32) -> Result<Self> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+            ..Default::default()
+        };
+        let (mut output, mut target, mut vs, mut ps) = (None, None, None, None);
+        let src = format!("#define SDR_WHITE {:?}\n{HDR_SHADER}", sdr_white.max(0.5));
+        let vs_code = crate::scale::compile(&src, s!("corner"), s!("vs_5_0"))?;
+        let ps_code = crate::scale::compile(&src, s!("pixel"), s!("ps_5_0"))?;
+        unsafe {
+            device.CreateTexture2D(&desc, None, Some(&mut output))?;
+            let output = output.unwrap();
+            device.CreateRenderTargetView(&output, None, Some(&mut target))?;
+            device.CreateVertexShader(&vs_code, None, Some(&mut vs))?;
+            device.CreatePixelShader(&ps_code, None, Some(&mut ps))?;
+            let viewport = D3D11_VIEWPORT { Width: width as f32, Height: height as f32, MaxDepth: 1.0, ..Default::default() };
+            Ok(ToneMapper { output, target: target.unwrap(), vs: vs.unwrap(), ps: ps.unwrap(), viewport, views: Vec::new() })
+        }
+    }
+
+    fn map(&mut self, device: &ID3D11Device, context: &ID3D11DeviceContext, input: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
+        let srv = match self.views.iter().find(|(t, _)| t == input) {
+            Some((_, v)) => v.clone(),
+            None => {
+                let mut v = None;
+                unsafe { device.CreateShaderResourceView(input, None, Some(&mut v))? };
+                let v = v.unwrap();
+                if self.views.len() == MAX_VIEWS {
+                    self.views.clear();
+                }
+                self.views.push((input.clone(), v.clone()));
+                v
+            }
+        };
+        unsafe {
+            context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.RSSetViewports(Some(&[self.viewport]));
+            context.OMSetRenderTargets(Some(&[Some(self.target.clone())]), None);
+            context.VSSetShader(&self.vs, None);
+            context.PSSetShader(&self.ps, None);
+            context.PSSetShaderResources(0, Some(&[Some(srv)]));
+            context.Draw(3, 0);
+            context.OMSetRenderTargets(None, None);
+            context.PSSetShaderResources(0, Some(&[None]));
+        }
+        Ok(self.output.clone())
+    }
+}
+
 struct Newer {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
     pool: Direct3D11CaptureFramePool,
     capture: GraphicsCaptureSession,
     size: SizeInt32,
@@ -550,6 +640,8 @@ struct Newer {
     picture: Option<(Direct3D11CaptureFrame, ID3D11Texture2D)>,
     /// Goes to the converter with the first picture. None when Windows draws the mouse, or nobody.
     pointer: Option<Pointer>,
+    /// Active only when capturing an HDR display; converts scRGB float frames to SDR BGRA on the GPU.
+    tonemap: Option<ToneMapper>,
 }
 
 /// Asks Windows to leave out the yellow border. Without the permission (Screenshot borders, in the privacy settings) it
@@ -592,12 +684,15 @@ impl Newer {
             // One is always taken, see `picture`. When every refresh of the screen is wanted, the next can come before the
             // free one is emptied, and a fifth of the pictures got lost.
             let buffers = if fps as i32 >= hz { 3 } else { 2 };
-            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-                &winrt,
-                DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                buffers,
-                size,
-            )?;
+            let (pool, tonemap) = if screens::monitor_hdr(monitor)
+                && let Ok(tm) = ToneMapper::new(device, size.Width as u32, size.Height as u32, screens::sdr_white(monitor))
+                && let Ok(pool) = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt, DirectXPixelFormat::R16G16B16A16Float, buffers, size)
+            {
+                (pool, Some(tm))
+            } else {
+                let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, buffers, size)?;
+                (pool, None)
+            };
             let capture = pool.CreateCaptureSession(&item)?;
             // Hides the yellow border. Windows 10 does not have this switch.
             let no_border = may_hide_border() && capture.SetIsBorderRequired(false).is_ok();
@@ -622,7 +717,7 @@ impl Newer {
                 Err(e) if !config.mouse => return Err(e),
                 _ => None,
             };
-            Ok(Newer { pool, capture, size, filled: size, window, no_border, picture: None, pointer })
+            Ok(Newer { device: device.clone(), context: context.clone(), pool, capture, size, filled: size, window, no_border, picture: None, pointer, tonemap })
         }
     }
 
@@ -641,7 +736,11 @@ impl Newer {
             }
             let access: IDirect3DDxgiInterfaceAccess = f.Surface()?.cast()?;
             let texture = unsafe { access.GetInterface::<ID3D11Texture2D>()? };
-            converter.set_input(&texture)?;
+            let shown = match &mut self.tonemap {
+                Some(tm) => tm.map(&self.device, &self.context, &texture)?,
+                None => texture.clone(),
+            };
+            converter.set_input(&shown)?;
             if size != self.filled {
                 converter.use_part(size);
                 self.filled = size;
@@ -903,6 +1002,13 @@ mod tests {
     fn the_card_of_the_monitor_can_be_used() {
         let Some((first, card, _)) = screens::card(screens::main()) else { return };
         assert!(create_device(Some(&card)).is_ok(), "card {first}");
+    }
+
+    #[test]
+    fn hdr_tonemap_shader_compiles() {
+        let src = format!("#define SDR_WHITE 2.5\n{HDR_SHADER}");
+        assert!(!crate::scale::compile(&src, s!("corner"), s!("vs_5_0")).unwrap().is_empty());
+        assert!(!crate::scale::compile(&src, s!("pixel"), s!("ps_5_0")).unwrap().is_empty());
     }
     use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
