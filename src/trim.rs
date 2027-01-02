@@ -59,6 +59,8 @@ enum Ask {
     Play(i64, i64),
     /// How big the box for the playing video is, in pixels.
     Size(i32, i32),
+    /// Live preview volume in percent (0..=100; 0 mutes).
+    Volume(u32),
     Pause,
 }
 
@@ -73,6 +75,7 @@ impl Ask {
             "seek" => Ask::Seek(time()?),
             "play" => Ask::Play(time()?, time()?),
             "size" => Ask::Size(time()? as i32, time()? as i32),
+            "vol" => Ask::Volume(time()?.clamp(0, 100) as u32),
             "pause" => Ask::Pause,
             _ => return None,
         })
@@ -307,6 +310,12 @@ impl Trimmer {
 
     pub fn effective_mic_volume(&self) -> u32 {
         if self.mic_muted { 0 } else { self.mic_volume }
+    }
+
+    /// Sends the current effective preview volume (0..=100%) to the live player.
+    pub fn sync_preview_volume(&mut self) {
+        let vol = self.effective_game_volume().min(100);
+        self.ask(&format!("vol {vol}"));
     }
 
     /// Whether anything has been trimmed, remixed, muted, or switched to vertical 9:16.
@@ -728,8 +737,10 @@ impl Player {
     }
 
     /// Plays a part. Returns where it stopped, and what was asked for, unless it came to the end.
-    unsafe fn play(&self, from: i64, to: i64, room: Option<(i32, i32)>, asked: &Receiver<Ask>) -> Result<(i64, Option<Ask>)> {
+    unsafe fn play(&self, from: i64, to: i64, room: Option<(i32, i32)>, volume: &mut u32, asked: &Receiver<Ask>) -> Result<(i64, Option<Ask>)> {
         unsafe {
+            let _ = self.engine.SetMuted(*volume == 0);
+            let _ = self.engine.SetVolume((*volume as f64 / 100.0).clamp(0.0, 1.0));
             self.engine.SetCurrentTime(from as f64 / SECOND as f64)?;
             self.engine.Play()?;
             let (mut size, mut told) = (room.map(|room| self.fit(room)).transpose()?, std::time::Instant::now());
@@ -739,6 +750,11 @@ impl Player {
                 match wanted {
                     Err(RecvTimeoutError::Timeout) => {}
                     Ok(Ask::Size(width, height)) => size = Some(self.fit((width, height))?),
+                    Ok(Ask::Volume(v)) => {
+                        *volume = v.min(100);
+                        let _ = self.engine.SetMuted(*volume == 0);
+                        let _ = self.engine.SetVolume((*volume as f64 / 100.0).clamp(0.0, 1.0));
+                    }
                     wanted => {
                         self.engine.Pause()?;
                         return Ok((at, Some(wanted.unwrap_or(Ask::Pause))));
@@ -894,8 +910,9 @@ unsafe fn watch(clip: &Path, widest: u32, asked: &Receiver<Ask>) -> Result<()> {
     let mut chip = pictures.device.is_some();
     let mut question = Some(Ask::Look(End::Start, 0));
     let mut player = None;
-    // Of the box for the video.
+    // Of the box for the video, and live preview volume (0..=100%).
     let mut room = None;
+    let mut volume = 100u32;
     loop {
         let Some(wanted) = question.take().or_else(|| asked.recv().ok()) else { return Ok(()) };
         // More may have come while the last picture was made.
@@ -903,6 +920,7 @@ unsafe fn watch(clip: &Path, widest: u32, asked: &Receiver<Ask>) -> Result<()> {
         for wanted in std::iter::once(wanted).chain(asked.try_iter()) {
             match wanted {
                 Ask::Size(width, height) => room = Some((width, height)),
+                Ask::Volume(v) => volume = v.min(100),
                 _ => newest = Some(wanted),
             }
         }
@@ -911,9 +929,14 @@ unsafe fn watch(clip: &Path, widest: u32, asked: &Receiver<Ask>) -> Result<()> {
         let (end, time) = match wanted {
             Ask::Look(end, time) => (end, time),
             Ask::Seek(time) => (End::Stop, time),
-            Ask::Pause | Ask::Size(..) => continue,
+            Ask::Pause | Ask::Size(..) | Ask::Volume(..) => continue,
             Ask::Play(from, to) => {
-                let done = unsafe { player.take().map_or_else(|| Player::new(clip), Ok).and_then(|p| p.play(from, to, room, asked).map(|done| (p, done))) };
+                let done = unsafe {
+                    player
+                        .take()
+                        .map_or_else(|| Player::new(clip), Ok)
+                        .and_then(|p| p.play(from, to, room, &mut volume, asked).map(|done| (p, done)))
+                };
                 match done {
                     Ok((p, (at, next))) => {
                         player = Some(p);
@@ -1200,8 +1223,9 @@ unsafe fn export_remixed_inner(clip: &Path, to: &Path, start: i64, stop: i64, ga
         let vtype = reader.GetNativeMediaType(VIDEO, 0)?;
 
         let mut attrs = None;
-        MFCreateAttributes(&mut attrs, 1)?;
+        MFCreateAttributes(&mut attrs, 2)?;
         let attrs = attrs.unwrap();
+        attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
         attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
         let writer = MFCreateSinkWriterFromURL(&HSTRING::from(to), None, &attrs)?;
         let vtrack = writer.AddStream(&vtype)?;
@@ -1254,8 +1278,9 @@ unsafe fn export_vertical_inner(clip: &Path, to: &Path, start: i64, stop: i64, g
         let rattr = rattr.unwrap();
         rattr.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
         let mut wattr = None;
-        MFCreateAttributes(&mut wattr, 3)?;
+        MFCreateAttributes(&mut wattr, 4)?;
         let wattr = wattr.unwrap();
+        wattr.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
         wattr.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
         if hw {
             wattr.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
@@ -1493,6 +1518,7 @@ mod tests {
     fn questions_are_read() {
         assert_eq!(Ask::read("start 5"), Some(Ask::Look(End::Start, 5)));
         assert_eq!(Ask::read("seek 42"), Some(Ask::Seek(42)));
+        assert_eq!(Ask::read("vol 50"), Some(Ask::Volume(50)));
         assert_eq!(Ask::read("play 5 90"), Some(Ask::Play(5, 90)));
         assert_eq!(Ask::read("pause"), Some(Ask::Pause));
         assert_eq!(fit((1440, 1080), (1600, 900)), (1200, 900));
@@ -1517,6 +1543,38 @@ mod tests {
         assert_eq!(i16::from_le_bytes([mixed[0], mixed[1]]), i16::MAX);
         let muted = mix_pcm(&g, &m, 0, 50);
         assert_eq!(i16::from_le_bytes([muted[0], muted[1]]), 10_000);
+    }
+
+    #[test]
+    fn remixed_audio_export_writes_valid_mp4() {
+        let folder = std::env::temp_dir().join(format!("crust-remix-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let clip = folder.join("src.mp4");
+        let out = folder.join("out.mp4");
+        let video = crate::buffer::VideoFormat {
+            width: 64,
+            height: 64,
+            fps: 10,
+            bitrate: 100_000,
+            hevc: false,
+            header: vec![0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x0A, 0xDA, 0x11, 0xA1, 0, 0, 3, 0, 1, 0, 0, 3, 0, 0x14, 0x8F, 0x12, 0x26, 0xA0, 0, 0, 0, 1, 0x68, 0xCE, 0x0F, 0xC8],
+        };
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
+            let mut writer = mp4::Mp4Writer::new(&clip, &video, crate::config::Apart::No).unwrap();
+            for i in 0..10 {
+                let pts = i * SECOND / 10;
+                writer.write_video(&crate::buffer::Packet { pts, key: i % 5 == 0, data: vec![0, 0, 0, 1, 0x65, 0x88, 0x84].into() }).unwrap();
+                let data = vec![0u8; (RATE / 10 * BLOCK) as usize];
+                writer.write_audio(&(crate::buffer::Packet { pts, key: false, data: data.into() }, None)).unwrap();
+            }
+            writer.finish().unwrap();
+            export_edited(&clip, &out, 0, SECOND, 50, 100, false).unwrap();
+            assert!(out.exists() && std::fs::metadata(&out).unwrap().len() > 0);
+            let _ = MFShutdown();
+        }
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     /// CRUST_CLIP, CRUST_START and CRUST_STOP in seconds. Makes the new clip next to it.
