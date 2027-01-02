@@ -67,7 +67,7 @@ const SOUND: u32 = 24_000;
 const EXTRA: u32 = 20_000;
 
 /// Adds a sound track, compressed on the way in.
-unsafe fn add_sound(writer: &IMFSinkWriter, rate: u32) -> Result<u32> {
+pub(crate) unsafe fn add_sound(writer: &IMFSinkWriter, rate: u32) -> Result<u32> {
     let audio_type = |subtype, bytes_per_second| -> Result<IMFMediaType> {
         unsafe {
             let t = MFCreateMediaType()?;

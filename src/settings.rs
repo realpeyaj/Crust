@@ -208,6 +208,27 @@ enum Item {
     Trim(usize),
     /// The picture: plays what will be kept.
     TrimPlay,
+    /// Previous or next clip in the list, without leaving the editor.
+    TrimPrev,
+    TrimNext,
+    /// Opens the clip's folder with the file selected.
+    TrimReveal,
+    /// Inline clip rename button.
+    TrimRename,
+    /// Transport controls and aspect ratio toggle (Original vs 9:16).
+    TrimBack5,
+    TrimToggle,
+    TrimFwd5,
+    TrimAspect,
+    /// Click or drag anywhere on the timeline to scrub the playhead.
+    TrimSeek,
+    /// Audio track mute buttons and volume sliders.
+    TrimGameMute,
+    TrimGameVol,
+    TrimMicMute,
+    TrimMicVol,
+    /// Copies the clip for Discord right from the editor.
+    TrimDiscord,
     /// Where the shorter clip starts and stops, and what to do with it.
     TrimStart,
     TrimStop,
@@ -363,14 +384,30 @@ impl Layout {
 
     fn area(self, item: Item) -> [i32; 4] {
         let (dx, dy) = (self.width - WIDTH, self.height - HEIGHT);
-        if let TrimPlay | TrimStart | TrimStop | TrimSave | TrimBack = item {
+        if let TrimPlay | TrimPrev | TrimNext | TrimReveal | TrimRename | TrimBack5 | TrimToggle | TrimFwd5 | TrimAspect | TrimSeek | TrimGameMute | TrimGameVol | TrimMicMute | TrimMicVol | TrimDiscord | TrimStart | TrimStop | TrimSave | TrimBack = item {
             let (r, t) = (self.right(), self.trim_box()[3]);
+            let cx = ((LEFT + r) / 2).clamp(LEFT + 168, r - 172);
+            let (tl, tr) = self.cut_bounds();
             return match item {
+                TrimPrev => [LEFT, 14, LEFT + 28, 42],
+                TrimNext => [LEFT + 32, 14, LEFT + 60, 42],
+                TrimReveal => [r - 94, 56, r, 78],
                 TrimPlay => self.trim_box(),
-                TrimStart => [self.cut_at(self.cut.0) - 14, t + 40, self.cut_at(self.cut.0), t + 68],
-                TrimStop => [self.cut_at(self.cut.1), t + 40, self.cut_at(self.cut.1) + 14, t + 68],
-                TrimSave => [r - 100, t + 82, r, t + 114],
-                _ => [r - 184, t + 82, r - 108, t + 114],
+                TrimBack5 => [cx - 52, t + 10, cx - 20, t + 38],
+                TrimToggle => [cx - 16, t + 10, cx + 16, t + 38],
+                TrimFwd5 => [cx + 20, t + 10, cx + 52, t + 38],
+                TrimAspect => [r - 116, t + 10, r, t + 38],
+                TrimSeek => [tl, t + 50, tr, t + 158],
+                TrimStart => [self.cut_at(self.cut.0) - 10, t + 66, self.cut_at(self.cut.0), t + 98],
+                TrimStop => [self.cut_at(self.cut.1), t + 66, self.cut_at(self.cut.1) + 10, t + 98],
+                TrimGameMute => [LEFT + 8, t + 106, LEFT + 26, t + 126],
+                TrimGameVol => [LEFT + 64, t + 106, LEFT + 114, t + 126],
+                TrimMicMute => [LEFT + 8, t + 134, LEFT + 26, t + 154],
+                TrimMicVol => [LEFT + 64, t + 134, LEFT + 114, t + 154],
+                TrimRename => [LEFT, t + 172, LEFT + 76, t + 204],
+                TrimBack => [r - 262, t + 172, r - 202, t + 204],
+                TrimDiscord => [r - 194, t + 172, r - 108, t + 204],
+                _ => [r - 100, t + 172, r, t + 204],
             };
         }
         if let Select | SelectAll | SelectStop | DeleteSelected = item {
@@ -422,14 +459,19 @@ impl Layout {
 
     /// The picture of the clip that is being trimmed. What is under it needs the rest.
     fn trim_box(self) -> [i32; 4] {
-        let height = ((self.right() - LEFT) * 9 / 16).min(self.bottom() - 68 - 124);
-        [LEFT, 68, self.right(), 68 + height]
+        let height = ((self.right() - LEFT) * 9 / 16).min(self.bottom() - 84 - 216).max(160);
+        [LEFT, 84, self.right(), 84 + height]
+    }
+
+    /// Horizontal pixel span of the timeline track (leaving room on the left for audio track controls).
+    fn cut_bounds(self) -> (i32, i32) {
+        (LEFT + 120, self.right() - 12)
     }
 
     /// Where a part of the clip is on the line under its picture.
     fn cut_at(self, part: f32) -> i32 {
-        let (l, r) = (LEFT + 8, self.right() - 8);
-        l + (part * (r - l) as f32) as i32
+        let (l, r) = self.cut_bounds();
+        l + (part.clamp(0.0, 1.0) * (r - l) as f32) as i32
     }
 
     fn columns(self) -> i32 {
@@ -1242,6 +1284,8 @@ struct Form {
     pictures: Pictures,
     /// The clip that is being cut shorter.
     trim: RefCell<Option<Trimmer>>,
+    /// New clip filename while renaming inside the clip editor.
+    renaming: RefCell<Option<String>>,
     /// How far beside the end of the clip the mouse took it.
     grab: Cell<i32>,
     /// The clip whose delete button was clicked once.
@@ -1362,6 +1406,7 @@ pub fn open(
             clips: RefCell::default(),
             pictures: Pictures::default(),
             trim: RefCell::default(),
+            renaming: RefCell::default(),
             grab: Cell::new(0),
             deleting: Cell::new(None),
             chosen: RefCell::default(),
@@ -1757,13 +1802,58 @@ impl Painter<'_> {
         }
     }
 
-    /// The clip that is being cut shorter: the picture at the end that was moved last, and both ends on a line.
+    /// Lightweight SteelSeries Moments-style clip editor: info strip, preview with 9:16 crop guide,
+    /// transport bar, timeline ruler, audio waveforms with volume/mute controls, and quick actions.
     fn trimming(&self, trimmer: &Trimmer) {
         let area @ [l, t, r, b] = self.at.trim_box();
         let view = trimmer.view.lock().unwrap();
+        let line = DT_VCENTER | DT_SINGLELINE;
+
+        // Top clip switcher arrows (< >) in header.
+        let clips = self.form.clips.borrow();
+        let pos = clips.iter().position(|c| *c == trimmer.clip);
+        for (item, enabled, pts) in [
+            (TrimPrev, pos.is_some_and(|i| i > 0), [(16, 10), (11, 14), (16, 18)]),
+            (TrimNext, pos.is_some_and(|i| i + 1 < clips.len()), [(12, 10), (17, 14), (12, 18)]),
+        ] {
+            let [bl, bt, br, bb] = self.at.area(item);
+            if enabled && self.hover(item) {
+                self.round([bl, bt, br, bb], 6, SELECTED, true);
+            }
+            let rgb = if !enabled { TRACK } else if self.hover(item) { WHITE } else { DIM };
+            self.lines(&pts.map(|(dx, dy)| (bl + dx, bt + dy)), rgb);
+        }
+        drop(clips);
+
+        // Top metadata & rename strip (y = 56..78).
+        let reveal = self.at.area(TrimReveal);
+        if let Some(typed) = &*self.form.renaming.borrow() {
+            self.round([l, 55, reveal[0] - 8, 79], 6, GROUP, true);
+            self.round([l, 55, reveal[0] - 8, 79], 6, ACCENT, false);
+            let shown = if typed.is_empty() { "Enter new clip name...".into() } else { format!("{typed}|") };
+            self.text(&shown, [l + 8, 55, reveal[0] - 14, 79], SMALL, if typed.is_empty() { DIM } else { WHITE }, line);
+        } else {
+            let stem = trimmer.clip.file_stem().unwrap_or_default().to_string_lossy();
+            let qual = if view.height > 0 { format!("{}p, {} FPS  \u{00B7}  ", view.height, view.fps) } else { String::new() };
+            let meta = format!("{qual}{}  \u{00B7}  {stem}", file_size(trimmer.bytes));
+            self.text(&meta, [l, 56, reveal[0] - 8, 78], SMALL, DIM, line | DT_END_ELLIPSIS);
+        }
+        self.text("Show in folder", reveal, SMALL, if self.hover(TrimReveal) { WHITE } else { ACCENT }, line | DT_RIGHT);
+
+        // Video preview box.
         self.round(area, 7, SIDE, true);
         if let Some(picture) = &view.picture {
             self.still(picture, area);
+            // When 9:16 vertical mode is active, show a clear crop frame over the center 9:16 region.
+            if trimmer.vertical {
+                let h = (b - t).max(1);
+                let crop_w = (h * 9 / 16).min(r - l);
+                let cx = (l + r) / 2;
+                let (cl, cr) = (cx - crop_w / 2, cx + crop_w / 2);
+                self.dim_rect([l, t, cl, b], 0x9A);
+                self.dim_rect([cr, t, r, b], 0x9A);
+                self.round([cl, t + 1, cr, b - 1], 4, ACCENT, false);
+            }
             if !view.playing && view.video.is_none() && !view.held && !view.unplayable {
                 self.play_sign((l + r) / 2, (t + b) / 2, self.hover(TrimPlay));
             }
@@ -1776,41 +1866,189 @@ impl Painter<'_> {
             };
             self.text(text, [l + INSET, t, r - INSET, b], PLAIN, DIM, CENTER);
         }
+
         let usable = view.length > trim::SHORTEST;
+        let (tl, tr) = self.at.cut_bounds();
         let (from, to) = (self.at.cut_at(self.at.cut.0), self.at.cut_at(self.at.cut.1));
+
+        // Transport bar (y = b + 10 .. b + 38): time readout, [-5s] [Play] [+5s], [Original | 9:16].
         if usable {
-            let line = DT_VCENTER | DT_SINGLELINE;
-            self.text(&moment(view.start), [l, b + 12, r, b + 32], PLAIN, TEXT, line);
-            self.text(&moment(view.stop), [l, b + 12, r, b + 32], PLAIN, TEXT, line | DT_RIGHT);
-            let length = view.stop - view.start;
-            let size = file_size((trimmer.bytes as f64 * length as f64 / view.length as f64) as u64);
-            self.text(&format!("{} long, about {size}", moment(length)), [l, b + 12, r, b + 32], SMALL, DIM, line | DT_CENTER);
+            let cur = view.at.unwrap_or(view.start);
+            let sel = view.stop - view.start;
+            self.text(&format!("{} / {}", moment(cur), moment(sel)), [l, b + 10, l + 114, b + 38], SMALL, TEXT, line);
         }
-        let y = b + 54;
-        self.fill([l + 8, y - 1, r - 8, y + 2], TRACK);
+        for (item, label) in [(TrimBack5, "-5s"), (TrimToggle, if view.playing { "||" } else { "\u{25B6}" }), (TrimFwd5, "+5s")] {
+            let a = self.at.area(item);
+            let bg = if self.hover(item) { TRACK } else { GROUP };
+            self.round(a, 6, bg, true);
+            self.round(a, 6, LINE, false);
+            self.text(label, a, SMALL, if self.hover(item) { WHITE } else { TEXT }, CENTER);
+        }
+        let asp = self.at.area(TrimAspect);
+        let mid = (asp[0] + asp[2]) / 2;
+        self.round(asp, 6, GROUP, true);
+        self.round(asp, 6, if self.hover(TrimAspect) { DIM } else { LINE }, false);
+        if !trimmer.vertical {
+            self.round([asp[0] + 2, asp[1] + 2, mid, asp[3] - 2], 5, SELECTED, true);
+        } else {
+            self.soft([mid, asp[1] + 2, asp[2] - 2, asp[3] - 2], 5, SOFT);
+        }
+        self.text("Original", [asp[0], asp[1], mid, asp[3]], SMALL, if !trimmer.vertical { WHITE } else { DIM }, CENTER);
+        self.text("9:16", [mid, asp[1], asp[2], asp[3]], SMALL, if trimmer.vertical { WHITE } else { DIM }, CENTER);
+
+        // Timeline card (y = b + 46 .. b + 162).
+        self.round([l, b + 46, r, b + 162], 8, GROUP, true);
+        self.round([l, b + 46, r, b + 162], 8, LINE, false);
+        self.fill([tl - 4, b + 47, tl - 3, b + 161], LINE);
+
+        // Time ruler (y = b + 48 .. b + 64).
         if usable {
-            self.soft([from, y - 2, to, y + 3], 1, SOFT);
-            for (item, x) in [(TrimStart, from - 7), (TrimStop, to)] {
+            let secs = (view.length / SECOND).max(1);
+            let step = [1, 2, 5, 10, 15, 30, 60].into_iter().find(|&s| secs / s <= 6).unwrap_or(120);
+            let mut s = 0;
+            while s <= secs {
+                let x = self.at.cut_at((s * SECOND) as f32 / view.length as f32);
+                self.fill([x, b + 60, x + 1, b + 65], TRACK);
+                if x + 28 <= tr {
+                    self.text(&format!("{}:{:02}", s / 60, s % 60), [x + 2, b + 47, x + 36, b + 61], SMALL, DIM, line);
+                }
+                s += step;
+            }
+        }
+
+        // Video trim track (y = b + 66 .. b + 98).
+        self.text("Clip", [l + 10, b + 66, tl - 8, b + 98], SMALL, DIM, line);
+        self.round([tl, b + 68, tr, b + 96], 5, SIDE, true);
+        if usable {
+            self.round([from, b + 68, to, b + 96], 5, SELECTED, true);
+            self.soft([from, b + 68, to, b + 71], 1, SOFT);
+            self.soft([from, b + 93, to, b + 96], 1, SOFT);
+            for (item, x) in [(TrimStart, from - 9), (TrimStop, to)] {
                 let held = self.hover(item) || self.form.dragging.get() == Some(item);
-                self.round([x, y - 11, x + 7, y + 11], 3, if held { BRIGHT.0 } else { WHITE }, true);
+                self.round([x, b + 67, x + 9, b + 97], 3, if held { BRIGHT.0 } else { WHITE }, true);
+                self.fill([x + 4, b + 76, x + 5, b + 88], SIDE);
             }
-            if let Some(at) = view.at {
-                let x = self.at.cut_at(at as f32 / view.length as f32);
-                self.fill([x - 1, y - 7, x + 1, y + 8], WHITE);
-            }
-            let help = if view.unplayable { "Windows can't play this clip." } else { "Drag the ends. Space plays." };
-            self.text(help, [l, b + 82, self.at.area(TrimBack)[0] - 4, b + 114], SMALL, DIM, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        } else if view.length > 0 {
-            self.text("Too short to trim.", [l, b + 82, self.at.area(TrimBack)[0], b + 114], SMALL, DIM, DT_VCENTER | DT_SINGLELINE);
         }
+
+        // Audio tracks + waveforms (y = b + 104 .. b + 158).
+        let two = view.tracks >= 2;
+        let game_row = if two { [tl, b + 104, tr, b + 128] } else { [tl, b + 104, tr, b + 156] };
+        self.draw_audio_track(
+            if two { "Game" } else { "Audio" },
+            TrimGameMute,
+            TrimGameVol,
+            trimmer.game_muted,
+            trimmer.game_volume,
+            game_row,
+            &view.game_wave,
+            0x26A69A,
+        );
+        if two {
+            self.draw_audio_track(
+                "Mic",
+                TrimMicMute,
+                TrimMicVol,
+                trimmer.mic_muted,
+                trimmer.mic_volume,
+                [tl, b + 132, tr, b + 156],
+                &view.mic_wave,
+                0xE88B2C,
+            );
+        }
+
+        // White playhead line spanning ruler + video + audio tracks.
+        if usable && let Some(at) = view.at {
+            let x = self.at.cut_at(at as f32 / view.length as f32);
+            self.fill([x - 1, b + 48, x + 1, b + 160], WHITE);
+            self.round([x - 4, b + 47, x + 4, b + 54], 2, WHITE, true);
+        }
+
+        // Bottom action row (y = b + 172 .. b + 204): [Rename] ... [Back] [Discord] [Save clip].
+        let rename = self.at.area(TrimRename);
+        self.round(rename, 6, if self.hover(TrimRename) { TRACK } else { GROUP }, true);
+        self.round(rename, 6, LINE, false);
+        self.text("Rename", rename, SMALL, if self.hover(TrimRename) { WHITE } else { TEXT }, CENTER);
+
         self.text("Back", self.at.area(TrimBack), PLAIN, if self.hover(TrimBack) { DIM } else { WHITE }, CENTER);
+        let disc = self.at.area(TrimDiscord);
+        self.round(disc, 7, if self.hover(TrimDiscord) { TRACK } else { SELECTED }, true);
+        self.text("Discord", disc, PLAIN, if self.hover(TrimDiscord) { WHITE } else { TEXT }, CENTER);
+
         let save = self.at.area(TrimSave);
-        if view.start > 0 || view.stop < view.length {
+        let save_label = if trimmer.vertical { "Save 9:16" } else { "Save clip" };
+        let can_save = usable
+            && (view.start > 0
+                || view.stop < view.length
+                || trimmer.vertical
+                || trimmer.effective_game_volume() != 100
+                || (view.tracks >= 2 && trimmer.effective_mic_volume() != 100));
+        if can_save {
             self.soft(save, 7, if self.hover(TrimSave) { BRIGHT } else { SOFT });
-            self.text("Save clip", save, PLAIN, WHITE, CENTER);
+            self.text(save_label, save, PLAIN, WHITE, CENTER);
         } else {
             self.round(save, 7, SELECTED, true);
-            self.text("Save clip", save, PLAIN, DIM, CENTER);
+            self.text(save_label, save, PLAIN, DIM, CENTER);
+        }
+    }
+
+    /// Semi-transparent dark overlay rectangle (used for the 9:16 vertical crop guide).
+    fn dim_rect(&self, [l, t, r, b]: [i32; 4], alpha: u32) {
+        if r <= l || b <= t {
+            return;
+        }
+        unsafe {
+            let mut brush = std::ptr::null_mut();
+            GdipCreateSolidFill((alpha << 24) | 0x0C0C0E, &mut brush);
+            let path = crate::popup::rounded(self.px(l) as f32, self.px(t) as f32, self.px(r - l) as f32, self.px(b - t) as f32, 0.0);
+            GdipFillPath(self.graphics, brush as _, path);
+            GdipDeletePath(path);
+            GdipDeleteBrush(brush as _);
+        }
+    }
+
+    /// Draws one audio track row: label, mute toggle, compact volume bar on the left, and waveform bars on the right.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_audio_track(&self, label: &str, mute_item: Item, vol_item: Item, muted: bool, volume: u32, row: [i32; 4], wave: &[u8], accent: u32) {
+        let [tl, top, tr, bot] = row;
+        let mute_a = self.at.area(mute_item);
+        let vol_a = self.at.area(vol_item);
+        let mid_y = (vol_a[1] + vol_a[3]) / 2;
+        // Single-line track controls: [mute] Label [---o---] (no vertical overlap between Game and Mic rows).
+        let m_bg = if muted { 0x4A2224 } else if self.hover(mute_item) { TRACK } else { SIDE };
+        self.round([mute_a[0], mute_a[1] + 1, mute_a[2], mute_a[3] - 1], 4, m_bg, true);
+        self.text(if muted { "x" } else { "\u{266A}" }, mute_a, SMALL, if muted { ERROR } else { accent }, CENTER);
+        self.text(label, [mute_a[2] + 4, mute_a[1], vol_a[0] - 2, mute_a[3]], SMALL, if muted { DIM } else { TEXT }, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        // Mini volume slider (0..200%)
+        let (vl, vr) = (vol_a[0] + 4, vol_a[2] - 4);
+        let frac = if muted { 0.0 } else { (volume.min(200) as f32) / 200.0 };
+        let knob = vl + (frac * (vr - vl) as f32) as i32;
+        self.fill([vl, mid_y - 1, vr, mid_y + 2], TRACK);
+        if !muted && knob > vl {
+            self.fill([vl, mid_y - 1, knob, mid_y + 2], accent);
+        }
+        self.circle(knob, mid_y, 5, if muted { DIM } else { WHITE });
+
+        // Waveform lane
+        let lane_bg = if muted { SIDE } else { 0x131618 };
+        self.round(row, 5, lane_bg, true);
+        let bar_rgb = if muted { TRACK } else { accent };
+        let inner_h = (bot - top - 6).max(4);
+        let center_y = (top + bot) / 2;
+        if wave.is_empty() {
+            self.fill([tl + 4, center_y, tr - 4, center_y + 1], TRACK);
+        } else {
+            let count = wave.len();
+            let span = (tr - tl - 4).max(1);
+            let step = (span as f32 / count as f32).max(1.0);
+            let bar_w = (step as i32 - 1).max(1);
+            for (i, &amp) in wave.iter().enumerate() {
+                let x = tl + 2 + (i as f32 * step) as i32;
+                if x + bar_w > tr - 2 {
+                    break;
+                }
+                let half = ((amp as i32 * inner_h / 255) / 2).max(1);
+                self.fill([x, center_y - half, x + bar_w, center_y + half], bar_rgb);
+            }
         }
     }
 
@@ -2133,7 +2371,8 @@ impl Painter<'_> {
             None => {}
         }
         self.sidebar();
-        self.text(if trimmer.is_some() { "Trim clip" } else { PAGES[page].0 }, [LEFT, 0, LEFT + 200, HEADER_HEIGHT], HEADING, TEXT, DT_VCENTER | DT_SINGLELINE);
+        let title_x = if trimmer.is_some() { LEFT + 68 } else { LEFT };
+        self.text(if trimmer.is_some() { "Clip editor" } else { PAGES[page].0 }, [title_x, 0, title_x + 200, HEADER_HEIGHT], HEADING, TEXT, DT_VCENTER | DT_SINGLELINE);
         for item in [Minimize, Maximize, Close] {
             let [l, t, r, b] = self.at.area(item);
             if self.hover(item) {
@@ -2349,7 +2588,16 @@ impl Form {
         let fixed = ITEMS.iter().filter(|(i, p, _)| (*p == page || *p == ALL) && (self.changed() || !matches!(i, Save | Cancel)) && (*i != Games || self.can_filter() && !choosing) && !(choosing && matches!(i, Save | Cancel)));
         let mut items: Vec<_> = fixed.map(|(i, ..)| (*i, at.area(*i))).collect();
         if page == ALL {
-            items.extend([TrimPlay, TrimStart, TrimStop, TrimBack, TrimSave].map(|i| (i, at.area(i))));
+            let two = self.trim.borrow().as_ref().is_some_and(|t| t.view.lock().unwrap().tracks >= 2);
+            // Put TrimSeek before TrimStart/TrimStop so dragging the handles always takes priority.
+            let mut trim_items = vec![
+                TrimPrev, TrimNext, TrimReveal, TrimPlay, TrimBack5, TrimToggle, TrimFwd5, TrimAspect,
+                TrimSeek, TrimStart, TrimStop, TrimGameMute, TrimGameVol, TrimRename, TrimBack, TrimDiscord, TrimSave,
+            ];
+            if two {
+                trim_items.extend([TrimMicMute, TrimMicVol]);
+            }
+            items.extend(trim_items.into_iter().map(|i| (i, at.area(i))));
         }
         if page == CLIPS && choosing {
             items.extend((0..self.clips.borrow().len()).map(Play).chain([SelectAll, SelectStop, DeleteSelected]).map(|i| (i, at.area(i))));
@@ -2711,7 +2959,7 @@ impl Form {
     fn redraw_played(&self) {
         self.cover();
         let [l, _, r, b] = self.layout().trim_box();
-        let [left, top, right, bottom] = [l, b + 40, r, b + 68].map(|n| n * self.dpi.get() / 96);
+        let [left, top, right, bottom] = [l, b + 8, r, b + 164].map(|n| n * self.dpi.get() / 96);
         let _ = unsafe { InvalidateRect(Some(self.window), Some(&RECT { left, top, right, bottom }), false) };
     }
 
@@ -2845,6 +3093,16 @@ impl Form {
                 self.dragging.set(Some(item));
                 unsafe { SetCapture(self.window) };
             }
+            Some((TrimSeek, _)) => {
+                self.dragging.set(Some(TrimSeek));
+                self.scrub_to(x);
+                unsafe { SetCapture(self.window) };
+            }
+            Some((item @ (TrimGameVol | TrimMicVol), _)) => {
+                self.dragging.set(Some(item));
+                self.slide_trim_vol(item, x);
+                unsafe { SetCapture(self.window) };
+            }
             Some((item, _)) => self.press(item),
             None => {}
         }
@@ -2858,13 +3116,48 @@ impl Form {
         }
     }
 
+    fn scrub_to(&self, x: i32) {
+        let (l, r) = self.layout().cut_bounds();
+        if let Some(t) = &mut *self.trim.borrow_mut() {
+            let len = t.view.lock().unwrap().length;
+            if len > 0 {
+                let time = ((x - l).clamp(0, (r - l).max(1)) as i64 * len) / (r - l).max(1) as i64;
+                t.seek(time);
+            }
+        }
+    }
+
+    fn slide_trim_vol(&self, item: Item, x: i32) {
+        let [l, _, r, _] = self.layout().area(item);
+        let (vl, vr) = (l + 4, r - 4);
+        let part = ((x - vl) as f32 / (vr - vl).max(1) as f32).clamp(0.0, 1.0);
+        let vol = ((part * 200.0).round() as u32 / 5) * 5;
+        if let Some(t) = &mut *self.trim.borrow_mut() {
+            if item == TrimGameVol {
+                t.game_volume = vol;
+                t.game_muted = false;
+            } else {
+                t.mic_volume = vol;
+                t.mic_muted = false;
+            }
+        }
+    }
+
     fn mouse_move(&self, (x, y): (i32, i32)) {
         if let Some(item @ (TrimStart | TrimStop)) = self.dragging.get() {
-            let (l, r) = (self.layout().cut_at(0.0), self.layout().cut_at(1.0));
+            let (l, r) = self.layout().cut_bounds();
             if let Some(t) = &*self.trim.borrow() {
                 t.view.lock().unwrap().held = true;
             }
             self.move_end(item, |v| (x - self.grab.get() - l) as i64 * v.length / (r - l) as i64);
+            return self.redraw();
+        }
+        if self.dragging.get() == Some(TrimSeek) {
+            self.scrub_to(x);
+            return self.redraw();
+        }
+        if let Some(item @ (TrimGameVol | TrimMicVol)) = self.dragging.get() {
+            self.slide_trim_vol(item, x);
             return self.redraw();
         }
         if let Some(item) = self.dragging.get() {
@@ -2889,7 +3182,9 @@ impl Form {
     fn mouse_up(&self) {
         if let Some(item) = self.dragging.take() {
             let _ = unsafe { ReleaseCapture() };
-            if let Some(t) = &mut *self.trim.borrow_mut() {
+            if matches!(item, TrimStart | TrimStop)
+                && let Some(t) = &mut *self.trim.borrow_mut()
+            {
                 t.let_go();
             }
             if item == OwnVolume {
@@ -2979,19 +3274,77 @@ impl Form {
                 self.focus.set(None);
                 self.hover.set(None);
             }
-            TrimPlay => {
+            TrimPlay | TrimToggle => {
                 if let Some(t) = &mut *self.trim.borrow_mut() {
                     t.play();
                 }
             }
+            TrimPrev | TrimNext => {
+                let target = {
+                    let clips = self.clips.borrow();
+                    let cur = self.trim.borrow().as_ref().map(|t| t.clip.clone());
+                    cur.and_then(|c| clips.iter().position(|p| *p == c)).and_then(|i| {
+                        let next = if item == TrimPrev { i.checked_sub(1)? } else { i + 1 };
+                        clips.get(next).cloned()
+                    })
+                };
+                if let Some(clip) = target {
+                    self.renaming.replace(None);
+                    let [l, t, r, b] = self.layout().trim_box().map(|n| n * self.dpi.get() / 96);
+                    self.trim.replace(Some(Trimmer::new(clip, self.window, [r - l, b - t])));
+                }
+            }
+            TrimReveal => {
+                if let Some(t) = &*self.trim.borrow() {
+                    use std::os::windows::process::CommandExt;
+                    let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", t.clip.display())).spawn();
+                }
+            }
+            TrimRename => {
+                if let Some(t) = &*self.trim.borrow() {
+                    let stem = t.clip.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                    self.renaming.replace(Some(stem));
+                }
+            }
+            TrimBack5 => {
+                if let Some(t) = &mut *self.trim.borrow_mut() {
+                    t.jump(-5 * SECOND);
+                }
+            }
+            TrimFwd5 => {
+                if let Some(t) = &mut *self.trim.borrow_mut() {
+                    t.jump(5 * SECOND);
+                }
+            }
+            TrimAspect => {
+                if let Some(t) = &mut *self.trim.borrow_mut() {
+                    t.vertical = !t.vertical;
+                }
+            }
+            TrimGameMute => {
+                if let Some(t) = &mut *self.trim.borrow_mut() {
+                    t.game_muted = !t.game_muted;
+                }
+            }
+            TrimMicMute => {
+                if let Some(t) = &mut *self.trim.borrow_mut() {
+                    t.mic_muted = !t.mic_muted;
+                }
+            }
+            TrimDiscord => {
+                let clip = self.trim.borrow().as_ref().map(|t| t.clip.display().to_string());
+                if let Some(clip) = clip
+                    && let Err(e) = crate::start_again(&["small", &clip])
+                {
+                    *self.error.borrow_mut() = e;
+                }
+            }
             TrimBack => self.stop_trimming(),
             TrimSave => {
-                let wanted = self.trim.borrow().as_ref().and_then(|t| {
-                    let v = t.view.lock().unwrap();
-                    (v.start > 0 || v.stop < v.length).then(|| [v.start.to_string(), v.stop.to_string(), t.clip.display().to_string()])
-                });
-                if let Some([start, stop, clip]) = wanted {
-                    *self.error.borrow_mut() = crate::start_again(&["trim", &start, &stop, &clip]).err().unwrap_or_default();
+                let args = self.trim.borrow().as_ref().and_then(Trimmer::export_args);
+                if let Some(args) = args {
+                    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                    *self.error.borrow_mut() = crate::start_again(&refs).err().unwrap_or_default();
                     self.stop_trimming();
                 }
             }
@@ -3074,6 +3427,7 @@ impl Form {
 
     /// Back to the list. The memory for its pictures is given back.
     fn stop_trimming(&self) {
+        self.renaming.replace(None);
         if self.trim.take().is_some() {
             self.focus.set(None);
             self.hover.set(None);
@@ -3081,8 +3435,29 @@ impl Form {
         }
     }
 
-    /// Takes over the size that is being typed. False when it can't be used.
+    /// Takes over the size or clip name that is being typed. False when it can't be used.
     fn finish_typing(&self) -> bool {
+        if let Some(name) = self.renaming.borrow().clone() {
+            self.error.borrow_mut().clear();
+            let result = self.trim.borrow_mut().as_mut().map(|t| t.rename(&name));
+            match result {
+                Some(Ok(new_path)) => {
+                    self.renaming.replace(None);
+                    let [l, t, r, b] = self.layout().trim_box().map(|n| n * self.dpi.get() / 96);
+                    self.trim.replace(Some(Trimmer::new(new_path, self.window, [r - l, b - t])));
+                    self.look_for_clips();
+                    return true;
+                }
+                Some(Err(e)) => {
+                    *self.error.borrow_mut() = e;
+                    return false;
+                }
+                None => {
+                    self.renaming.replace(None);
+                    return true;
+                }
+            }
+        }
         let Some(text) = self.typed.borrow().clone() else { return true };
         self.error.borrow_mut().clear();
         if !text.is_empty() {
@@ -3097,6 +3472,16 @@ impl Form {
     }
 
     fn type_letter(&self, letter: u32) {
+        if let Some(text) = &mut *self.renaming.borrow_mut() {
+            match char::from_u32(letter) {
+                Some('\u{8}') => drop(text.pop()),
+                Some(c) if !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') && text.len() < 80 => {
+                    text.push(c);
+                }
+                _ => return,
+            }
+            return self.redraw();
+        }
         if let Some(text) = &mut *self.typed.borrow_mut() {
             match char::from_u32(letter) {
                 Some('\u{8}') => drop(text.pop()),
@@ -3109,6 +3494,17 @@ impl Form {
     }
 
     fn key(&self, vk: VIRTUAL_KEY) {
+        if self.renaming.borrow().is_some() {
+            match vk {
+                VK_ESCAPE => {
+                    self.renaming.replace(None);
+                    self.error.borrow_mut().clear();
+                }
+                VK_RETURN => drop(self.finish_typing()),
+                _ => return,
+            }
+            return self.redraw();
+        }
         if self.typed.borrow().is_some() {
             match vk {
                 VK_ESCAPE => {
@@ -3134,8 +3530,10 @@ impl Form {
             (VK_RIGHT, Some(TrimStart)) => self.move_end(TrimStart, |v| v.start + SECOND * 5 / 4),
             (VK_LEFT, Some(TrimStop)) => self.move_end(TrimStop, |v| v.stop - SECOND / 10),
             (VK_RIGHT, Some(TrimStop)) => self.move_end(TrimStop, |v| v.stop + SECOND / 10),
-            (VK_SPACE, None | Some(TrimPlay | TrimStart | TrimStop)) if self.trim.borrow().is_some() => return self.press(TrimPlay),
-            (VK_RETURN, Some(TrimPlay)) => return self.press(TrimPlay),
+            (VK_LEFT, _) if self.trim.borrow().is_some() => return self.press(TrimBack5),
+            (VK_RIGHT, _) if self.trim.borrow().is_some() => return self.press(TrimFwd5),
+            (VK_SPACE, None | Some(TrimPlay | TrimToggle | TrimSeek | TrimStart | TrimStop)) if self.trim.borrow().is_some() => return self.press(TrimPlay),
+            (VK_RETURN, Some(TrimPlay | TrimToggle)) => return self.press(TrimPlay),
             (VK_TAB, focus) => {
                 let items: Vec<_> = self.items().into_iter().map(|(i, _)| i).collect();
                 let count = items.len();
@@ -3159,7 +3557,7 @@ impl Form {
             (VK_LEFT | VK_RIGHT, Some(item @ (Length | Quality | Source | Monitor | Resolution | Rate | Bitrate | MicVolume | PcVolume | DiscordVolume | OwnVolume | MicDevice | PcDevice | Storage | DiscordFormat | Gpu | PcSound | MicFile | MicNoise))) => {
                 self.draft.borrow_mut().step(item, vk == VK_RIGHT)
             }
-            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Quality | Resolution | Storage | DiscordFormat | Gpu | PcSound | Rate | Source | Monitor | MicDevice | PcDevice | Stretch | Hevc | Mouse | Mic | MicFile | MicNoise | DesktopFolder | TrimmedFolder | Startup | Auto | Status | Boost | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | Browse | Recorders | Update | Report | Log | Discord | Donate | Play(_) | Trim(_) | TrimSave | TrimBack | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Select | SelectAll | SelectStop | DeleteSelected | Folder | Games | Cancel | Minimize | Maximize | Close | Save))) => {
+            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Quality | Resolution | Storage | DiscordFormat | Gpu | PcSound | Rate | Source | Monitor | MicDevice | PcDevice | Stretch | Hevc | Mouse | Mic | MicFile | MicNoise | DesktopFolder | TrimmedFolder | Startup | Auto | Status | Boost | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | Browse | Recorders | Update | Report | Log | Discord | Donate | Play(_) | Trim(_) | TrimPrev | TrimNext | TrimReveal | TrimRename | TrimBack5 | TrimToggle | TrimFwd5 | TrimAspect | TrimGameMute | TrimMicMute | TrimDiscord | TrimSave | TrimBack | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Select | SelectAll | SelectStop | DeleteSelected | Folder | Games | Cancel | Minimize | Maximize | Close | Save))) => {
                 return self.press(item);
             }
             (VK_RETURN, _) if self.trim.borrow().is_none() => return self.save(),
@@ -3815,11 +4213,22 @@ mod tests {
                     let inside = PAGES[*page].1.iter().any(|(_, rows)| rows.windows(2).any(|w| w[0] < *t && *b < w[1]));
                     assert!(inside && *l >= LEFT + INSET && *r <= at.right() - INSET, "{i:?} is not in a row");
                 }
-                // The ends of a clip stay apart, also when they are at the same place.
+                // The ends of a clip stay apart, also when they are at the same place, and no editor controls overlap.
                 let trimming = Layout { cut: (0.5, 0.5), ..at };
                 let areas = [TrimStart, TrimStop, TrimBack, TrimSave].map(|i| trimming.area(i));
                 assert!(areas[0][2] <= areas[1][0] && areas[2][2] <= areas[3][0] && areas[1][3] <= areas[2][1]);
                 assert!(trimming.trim_box()[3] > 200 && areas[3][3] <= at.bottom());
+                let editor = [
+                    TrimPrev, TrimNext, TrimReveal, TrimPlay, TrimBack5, TrimToggle, TrimFwd5, TrimAspect,
+                    TrimGameMute, TrimGameVol, TrimMicMute, TrimMicVol, TrimRename, TrimBack, TrimDiscord, TrimSave,
+                ]
+                .map(|i| (i, trimming.area(i)));
+                for (n, (a, [l, t, r, b])) in editor.iter().enumerate() {
+                    assert!(*l >= LEFT && *t >= 0 && l < r && t < b && *r <= width && *b <= at.bottom(), "{a:?} out of bounds at {width}x{height}");
+                    for (c, [l2, t2, r2, b2]) in &editor[n + 1..] {
+                        assert!(r <= l2 || r2 <= l || b <= t2 || b2 <= t, "{a:?} overlaps {c:?} at {width}x{height}");
+                    }
+                }
                 // What can be done with chosen clips fits under them, and Select above them.
                 let areas = [SelectAll, SelectStop, DeleteSelected].map(|i| at.area(i));
                 assert!(areas[0][0] >= LEFT + 80 && areas[0][2] <= areas[1][0] && areas[1][2] <= areas[2][0] && areas[2][3] <= height && areas[0][1] >= at.bottom());
