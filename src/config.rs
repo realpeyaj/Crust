@@ -58,6 +58,8 @@ pub struct Config {
     pub output_device: String,
     /// Also saves the game and the microphone as sound files of their own, for editing.
     pub apart: Apart,
+    /// Reduces background fan, hum, and keyboard noise on the microphone.
+    pub mic_noise: Noise,
     /// With `game_only`, also records Discord.
     pub discord_sound: bool,
     pub discord_volume: u32,
@@ -124,6 +126,15 @@ pub enum Apart {
     Files,
     /// As two more tracks in the clip.
     Tracks,
+}
+
+/// How strongly background noise is reduced on the microphone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Noise {
+    #[default]
+    Off,
+    Low,
+    High,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -239,6 +250,7 @@ fn defaults(base: &Path) -> Config {
         mic_device: String::new(),
         output_device: String::new(),
         apart: Apart::No,
+        mic_noise: Noise::Off,
         discord_sound: false,
         discord_volume: 100,
         discord_status: true,
@@ -273,7 +285,7 @@ fn to_text(c: &Config, base: &Path) -> String {
     };
     format!(
         "# Written by the settings window. Right-click the Crust icon near the clock, then Settings.\n\
-         replay_seconds = {}\nbitrate_mbps = {}\nconstant_quality = {}\nfps = {}\nmonitor = {}\nvideo_size = {size}\nstretch = {}\nhevc = {}\ndiscord_copy = {}\nmouse = {}\nreplay_in = {}\npc_sound = {}\ngame_sound_only = {}\ndiscord_sound = {}\ndiscord_volume = {}\ndiscord_status = {}\noutput_device = {}\npc_volume = {}\nmic = {}\nmic_muted = {}\nmic_volume = {}\nmic_device = {}\nmic_own_file = {}\ncrust_volume = {}\n\
+         replay_seconds = {}\nbitrate_mbps = {}\nconstant_quality = {}\nfps = {}\nmonitor = {}\nvideo_size = {size}\nstretch = {}\nhevc = {}\ndiscord_copy = {}\nmouse = {}\nreplay_in = {}\npc_sound = {}\ngame_sound_only = {}\ndiscord_sound = {}\ndiscord_volume = {}\ndiscord_status = {}\noutput_device = {}\npc_volume = {}\nmic = {}\nmic_muted = {}\nmic_volume = {}\nmic_device = {}\nmic_own_file = {}\nmic_noise_suppression = {}\ncrust_volume = {}\n\
          save_replay_key = {}\nrecord_key = {}\non_off_key = {}\ndiscord_copy_key = {}\nmic_key = {}\nscreenshot_key = {}\nstart_with_windows = {}\nstart_turned_on = {}\nauto_on_off = {}\ngo_first_when_busy = {}\ngpu = {}\noutput_folder = {}\ndesktop_folder = {}\ntrimmed_folder = {}\nsettings_window_size = {}x{}\n",
         c.replay_seconds,
         c.bitrate_mbps,
@@ -300,6 +312,11 @@ fn to_text(c: &Config, base: &Path) -> String {
             Apart::No => "off",
             Apart::Files => "on",
             Apart::Tracks => "tracks",
+        },
+        match c.mic_noise {
+            Noise::Off => "off",
+            Noise::Low => "low",
+            Noise::High => "high",
         },
         c.own_volume,
         c.save_key.saved(),
@@ -383,6 +400,14 @@ fn parse(text: &str, base: &Path) -> Result<Config, String> {
                     "on" => Apart::Files,
                     "tracks" => Apart::Tracks,
                     _ => return Err("mic_own_file must be on, off or tracks".into()),
+                }
+            }
+            "mic_noise_suppression" => {
+                c.mic_noise = match value {
+                    "off" => Noise::Off,
+                    "low" => Noise::Low,
+                    "high" => Noise::High,
+                    _ => return Err("mic_noise_suppression must be off, low or high".into()),
                 }
             }
             "discord_sound" => c.discord_sound = switch()?,
@@ -521,6 +546,7 @@ mod tests {
         c.pc_sound = false;
         c.game_only = true;
         c.apart = Apart::Tracks;
+        c.mic_noise = Noise::High;
         c.discord_sound = true;
         c.discord_volume = 150;
         c.discord_status = false;
