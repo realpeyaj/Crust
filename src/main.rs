@@ -962,7 +962,11 @@ fn start() -> std::result::Result<(), String> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     if arguments.first().is_some_and(|a| a == "small") {
         let config = config::load(&config::file(&app_folder()), false)?;
-        small::run(&config.output, config.own_volume, config.discord_hevc, config.gpu, arguments.get(1).map(Into::into));
+        let edit = match arguments.get(2..6) {
+            Some([a, b, g, m]) => a.parse().ok().zip(b.parse().ok()).and_then(|(a, b)| Some((a, b, g.parse().ok()?, m.parse().ok()?))),
+            _ => None,
+        };
+        small::run(&config.output, config.own_volume, config.discord_hevc, config.gpu, arguments.get(1).map(Into::into), edit);
         return Ok(());
     }
     if let [what, clip, width] = &arguments[..]

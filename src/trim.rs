@@ -6,11 +6,13 @@ use crate::audio::{BLOCK, RATE};
 use crate::buffer::SECOND;
 use crate::toast::Look;
 use crate::{game, mp4, sound, toast, video};
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::io::{BufRead, Read, Write};
 use std::process::{ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,9 +21,14 @@ use windows::Win32::Graphics::DirectComposition::{IDCompositionDesktopDevice, ID
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{CreateBitmap, InvalidateRect};
+use windows::Win32::Media::Audio::{
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+    IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, WAVE_FORMAT_PCM,
+    eConsole, eRender,
+};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::System::Com::{CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, PROCESS_MODE_BACKGROUND_BEGIN, PROCESS_MODE_BACKGROUND_END, SetPriorityClass,
 };
@@ -57,8 +64,8 @@ enum Ask {
     Play(i64, i64),
     /// How big the box for the playing video is, in pixels.
     Size(i32, i32),
-    /// Live preview volume in percent (0..=100; 0 mutes).
-    Volume(u32),
+    /// Live preview volumes in percent (0..=200 each; 0 mutes) for Game/Audio and Mic.
+    Volume(u32, u32),
     Pause,
 }
 
@@ -73,7 +80,11 @@ impl Ask {
             "seek" => Ask::Seek(time()?),
             "play" => Ask::Play(time()?, time()?),
             "size" => Ask::Size(time()? as i32, time()? as i32),
-            "vol" => Ask::Volume(time()?.clamp(0, 100) as u32),
+            "vol" => {
+                let g = time()?.clamp(0, 200) as u32;
+                let m = time().unwrap_or(100).clamp(0, 200) as u32;
+                Ask::Volume(g, m)
+            }
             "pause" => Ask::Pause,
             _ => return None,
         })
@@ -122,6 +133,8 @@ pub struct Trimmer {
     pub mic_volume: u32,
     pub game_muted: bool,
     pub mic_muted: bool,
+    /// When true, Save replaces the original clip in place instead of writing a separate copy.
+    pub replace: bool,
     /// The other process ends when this is gone.
     ask: Option<ChildStdin>,
     process: Option<OwnedHandle>,
@@ -264,6 +277,7 @@ impl Trimmer {
             mic_volume: 100,
             game_muted: false,
             mic_muted: false,
+            replace: false,
             ask,
             process,
             size: [0; 2],
@@ -307,10 +321,10 @@ impl Trimmer {
         if self.mic_muted { 0 } else { self.mic_volume }
     }
 
-    /// Sends the current effective preview volume (0..=100%) to the live player.
+    /// Sends the current effective preview volumes (0..=200%) for Game/Audio and Mic to the live player.
     pub fn sync_preview_volume(&mut self) {
-        let vol = self.effective_game_volume().min(100);
-        self.ask(&format!("vol {vol}"));
+        let (g, m) = (self.effective_game_volume(), self.effective_mic_volume());
+        self.ask(&format!("vol {g} {m}"));
     }
 
     /// Whether anything has been trimmed, remixed, or muted.
@@ -338,7 +352,23 @@ impl Trimmer {
             self.clip.display().to_string(),
             self.effective_game_volume().to_string(),
             self.effective_mic_volume().to_string(),
+            if self.replace { "replace" } else { "copy" }.into(),
         ])
+    }
+
+    /// Builds arguments for `Crust.exe small ...`, carrying any current trim or volume edits.
+    pub fn discord_args(&self) -> Vec<String> {
+        let mut args = vec!["small".into(), self.clip.display().to_string()];
+        if self.has_changes() {
+            let v = self.view.lock().unwrap();
+            args.extend([
+                v.start.to_string(),
+                v.stop.to_string(),
+                self.effective_game_volume().to_string(),
+                self.effective_mic_volume().to_string(),
+            ]);
+        }
+        args
     }
 
     /// Renames the clip (along with any Discord copy or separate audio files) in place.
@@ -728,25 +758,212 @@ impl Player {
             Ok(size)
         }
     }
+}
+
+/// Lightweight WASAPI live audio mixer for clip preview: supports 0..=200% boost and independent Game + Mic tracks.
+struct PreviewAudio {
+    stop: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PreviewAudio {
+    fn start(clip: &Path, streams: &[u32], from: i64, to: i64, volumes: Arc<[AtomicU32; 2]>) -> Option<Self> {
+        let parts = mp4::part_names(clip);
+        let (game_src, mic_src) = if streams.len() >= 3 {
+            ((clip.to_path_buf(), streams[1]), Some((clip.to_path_buf(), streams[0])))
+        } else if parts[0].exists() && parts[1].exists() {
+            let first = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+            ((parts[0].clone(), first), Some((parts[1].clone(), first)))
+        } else if let Some(&s) = streams.last() {
+            ((clip.to_path_buf(), s), None)
+        } else {
+            return None;
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = channel();
+        let (s_flag, r_flag) = (stop.clone(), ready.clone());
+        let thread = std::thread::spawn(move || {
+            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let setup = unsafe { Self::open(&game_src, mic_src.as_ref(), from) };
+            let Ok((client, render, buf_frames, game, mic)) = setup else {
+                let _ = tx.send(false);
+                return;
+            };
+            let _ = tx.send(true);
+            while !r_flag.load(Ordering::Acquire) {
+                if s_flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if unsafe { client.Start() }.is_err() {
+                return;
+            }
+            let total_frames = ((to - from).max(0) * RATE / SECOND) as u64;
+            let mut written_frames = 0u64;
+            let mut g_buf = VecDeque::new();
+            let mut m_buf = VecDeque::new();
+            let (mut g_done, mut m_done) = (false, mic.is_none());
+            while !s_flag.load(Ordering::Relaxed) && written_frames < total_frames {
+                let Ok(padding) = (unsafe { client.GetCurrentPadding() }) else { break };
+                let avail = buf_frames.saturating_sub(padding) as u64;
+                let want_frames = avail.min(total_frames - written_frames) as usize;
+                if want_frames == 0 {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                let want_bytes = want_frames * BLOCK as usize;
+                Self::fill(&game, game_src.1, from, &mut g_buf, &mut g_done, want_bytes);
+                if let (Some(mr), Some((_, ms))) = (&mic, &mic_src) {
+                    Self::fill(mr, *ms, from, &mut m_buf, &mut m_done, want_bytes);
+                }
+                if g_buf.is_empty() && m_buf.is_empty() && g_done && m_done {
+                    break;
+                }
+                let g_chunk = Self::take(&mut g_buf, want_bytes);
+                let m_chunk = Self::take(&mut m_buf, want_bytes);
+                let gv = volumes[0].load(Ordering::Relaxed);
+                let mv = volumes[1].load(Ordering::Relaxed);
+                let mut mixed = mix_pcm(&g_chunk, &m_chunk, gv, mv);
+                mixed.resize(want_bytes, 0);
+                unsafe {
+                    if let Ok(ptr) = render.GetBuffer(want_frames as u32) {
+                        std::ptr::copy_nonoverlapping(mixed.as_ptr(), ptr, want_bytes);
+                        let _ = render.ReleaseBuffer(want_frames as u32, 0);
+                    }
+                }
+                written_frames += want_frames as u64;
+            }
+            let _ = unsafe { client.Stop() };
+            drop(mic);
+            drop(game);
+        });
+        if rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false) {
+            Some(PreviewAudio { stop, ready, thread: Some(thread) })
+        } else {
+            stop.store(true, Ordering::Relaxed);
+            let _ = thread.join();
+            None
+        }
+    }
+
+    unsafe fn open(
+        game_src: &(PathBuf, u32),
+        mic_src: Option<&(PathBuf, u32)>,
+        from: i64,
+    ) -> Result<(IAudioClient, IAudioRenderClient, u32, IMFSourceReader, Option<IMFSourceReader>)> {
+        unsafe {
+            let enumr: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let device = enumr.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            let fmt = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_PCM as u16,
+                nChannels: 2,
+                nSamplesPerSec: RATE as u32,
+                nAvgBytesPerSec: (RATE * BLOCK) as u32,
+                nBlockAlign: BLOCK as u16,
+                wBitsPerSample: 16,
+                cbSize: 0,
+            };
+            let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 600_000, 0, &fmt, None)?;
+            let buf_frames = client.GetBufferSize()?;
+            let render: IAudioRenderClient = client.GetService()?;
+            let game = open_pcm_reader(&game_src.0, game_src.1)?;
+            let _ = game.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(from.max(0)));
+            let mic = match mic_src {
+                Some((p, s)) => {
+                    let r = open_pcm_reader(p, *s)?;
+                    let _ = r.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(from.max(0)));
+                    Some(r)
+                }
+                None => None,
+            };
+            Ok((client, render, buf_frames, game, mic))
+        }
+    }
+
+    fn fill(reader: &IMFSourceReader, stream: u32, from: i64, queue: &mut VecDeque<u8>, done: &mut bool, need: usize) {
+        while queue.len() < need && !*done {
+            let (mut flags, mut time, mut sample) = (0, 0, None);
+            if unsafe { reader.ReadSample(stream, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample)) }.is_err() {
+                *done = true;
+                break;
+            }
+            if let Some(sample) = sample {
+                if let Ok(buffer) = unsafe { sample.ConvertToContiguousBuffer() } {
+                    let (mut ptr, mut len) = (std::ptr::null_mut(), 0);
+                    if unsafe { buffer.Lock(&mut ptr, None, Some(&mut len)) }.is_ok() {
+                        let slice = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+                        let skip = if time < from { ((from - time) * RATE / SECOND) as usize * BLOCK as usize } else { 0 };
+                        if skip < slice.len() {
+                            queue.extend(&slice[skip..]);
+                        }
+                        let _ = unsafe { buffer.Unlock() };
+                    }
+                }
+            }
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                *done = true;
+            }
+        }
+    }
+
+    fn take(queue: &mut VecDeque<u8>, n: usize) -> Vec<u8> {
+        let count = n.min(queue.len());
+        queue.drain(..count).collect()
+    }
+}
+
+impl Drop for PreviewAudio {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
 
     /// Plays a part. Returns where it stopped, and what was asked for, unless it came to the end.
-    unsafe fn play(&self, from: i64, to: i64, room: Option<(i32, i32)>, volume: &mut u32, asked: &Receiver<Ask>) -> Result<(i64, Option<Ask>)> {
+impl Player {
+    unsafe fn play(
+        &self,
+        clip: &Path,
+        streams: &[u32],
+        from: i64,
+        to: i64,
+        room: Option<(i32, i32)>,
+        volumes: &Arc<[AtomicU32; 2]>,
+        asked: &Receiver<Ask>,
+    ) -> Result<(i64, Option<Ask>)> {
         unsafe {
-            let _ = self.engine.SetMuted(*volume == 0);
-            let _ = self.engine.SetVolume((*volume as f64 / 100.0).clamp(0.0, 1.0));
+            let audio = PreviewAudio::start(clip, streams, from, to, volumes.clone());
+            if audio.is_some() {
+                let _ = self.engine.SetMuted(true);
+            } else {
+                let g = volumes[0].load(Ordering::Relaxed);
+                let _ = self.engine.SetMuted(g == 0);
+                let _ = self.engine.SetVolume((g as f64 / 100.0).clamp(0.0, 1.0));
+            }
             self.engine.SetCurrentTime(from as f64 / SECOND as f64)?;
             self.engine.Play()?;
             let (mut size, mut told) = (room.map(|room| self.fit(room)).transpose()?, std::time::Instant::now());
+            let mut audio_started = false;
             loop {
                 let wanted = asked.recv_timeout(Duration::from_millis(10));
                 let at = ((self.engine.GetCurrentTime() * SECOND as f64) as i64).min(to);
                 match wanted {
                     Err(RecvTimeoutError::Timeout) => {}
                     Ok(Ask::Size(width, height)) => size = Some(self.fit((width, height))?),
-                    Ok(Ask::Volume(v)) => {
-                        *volume = v.min(100);
-                        let _ = self.engine.SetMuted(*volume == 0);
-                        let _ = self.engine.SetVolume((*volume as f64 / 100.0).clamp(0.0, 1.0));
+                    Ok(Ask::Volume(g, m)) => {
+                        volumes[0].store(g.min(200), Ordering::Relaxed);
+                        volumes[1].store(m.min(200), Ordering::Relaxed);
+                        if audio.is_none() {
+                            let _ = self.engine.SetMuted(g == 0);
+                            let _ = self.engine.SetVolume((g as f64 / 100.0).clamp(0.0, 1.0));
+                        }
                     }
                     wanted => {
                         self.engine.Pause()?;
@@ -759,6 +976,12 @@ impl Player {
                 }
                 if self.engine.IsSeeking().as_bool() {
                     continue;
+                }
+                if !audio_started {
+                    audio_started = true;
+                    if let Some(a) = &audio {
+                        a.ready.store(true, Ordering::Release);
+                    }
                 }
                 if at >= to || self.engine.IsEnded().as_bool() {
                     self.engine.Pause()?;
@@ -876,15 +1099,15 @@ unsafe fn watch(clip: &Path, widest: u32, asked: &Receiver<Ask>) -> Result<()> {
     let packed_size = ((pictures.native_size.0 as i64) << 32) | pictures.native_size.1 as i64;
     send([INFO, packed_size, pictures.fps as i64, tracks, 0], &[])?;
     // Scan audio waveforms on a background thread so the first preview frame appears right away.
-    let (wave_clip, wave_len) = (clip.to_path_buf(), pictures.length);
+    let (wave_clip, wave_len, wave_streams) = (clip.to_path_buf(), pictures.length, streams.clone());
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        if streams.len() >= 3 {
+        if wave_streams.len() >= 3 {
             // Media Foundation lists Mp4Writer's [mixed, game, mic] in reverse: 0 = mic, 1 = game, 2 = mixed.
-            if let Ok(game) = scan_wave(&wave_clip, streams[1], wave_len) {
+            if let Ok(game) = scan_wave(&wave_clip, wave_streams[1], wave_len) {
                 let _ = send([WAVE, 0, game.len() as i64, 0, 0], &game);
             }
-            if let Ok(mic) = scan_wave(&wave_clip, streams[0], wave_len) {
+            if let Ok(mic) = scan_wave(&wave_clip, wave_streams[0], wave_len) {
                 let _ = send([WAVE, 1, mic.len() as i64, 0, 0], &mic);
             }
         } else if has_parts {
@@ -894,7 +1117,7 @@ unsafe fn watch(clip: &Path, widest: u32, asked: &Receiver<Ask>) -> Result<()> {
             if let Ok(mic) = scan_wave(&parts[1], MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, wave_len) {
                 let _ = send([WAVE, 1, mic.len() as i64, 0, 0], &mic);
             }
-        } else if let Some(&s) = streams.first()
+        } else if let Some(&s) = wave_streams.first()
             && let Ok(audio) = scan_wave(&wave_clip, s, wave_len)
         {
             let _ = send([WAVE, 0, audio.len() as i64, 0, 0], &audio);
@@ -903,9 +1126,9 @@ unsafe fn watch(clip: &Path, widest: u32, asked: &Receiver<Ask>) -> Result<()> {
     let mut chip = pictures.device.is_some();
     let mut question = Some(Ask::Look(End::Start, 0));
     let mut player = None;
-    // Of the box for the video, and live preview volume (0..=100%).
+    // Of the box for the video, and live preview volumes (0..=200% for Game and Mic).
     let mut room = None;
-    let mut volume = 100u32;
+    let volumes = Arc::new([AtomicU32::new(100), AtomicU32::new(100)]);
     loop {
         let Some(wanted) = question.take().or_else(|| asked.recv().ok()) else { return Ok(()) };
         // More may have come while the last picture was made.
@@ -913,7 +1136,10 @@ unsafe fn watch(clip: &Path, widest: u32, asked: &Receiver<Ask>) -> Result<()> {
         for wanted in std::iter::once(wanted).chain(asked.try_iter()) {
             match wanted {
                 Ask::Size(width, height) => room = Some((width, height)),
-                Ask::Volume(v) => volume = v.min(100),
+                Ask::Volume(g, m) => {
+                    volumes[0].store(g.min(200), Ordering::Relaxed);
+                    volumes[1].store(m.min(200), Ordering::Relaxed);
+                }
                 _ => newest = Some(wanted),
             }
         }
@@ -928,7 +1154,7 @@ unsafe fn watch(clip: &Path, widest: u32, asked: &Receiver<Ask>) -> Result<()> {
                     player
                         .take()
                         .map_or_else(|| Player::new(clip), Ok)
-                        .and_then(|p| p.play(from, to, room, &mut volume, asked).map(|done| (p, done)))
+                        .and_then(|p| p.play(clip, &streams, from, to, room, &volumes, asked).map(|done| (p, done)))
                 };
                 match done {
                     Ok((p, (at, next))) => {
@@ -1007,6 +1233,7 @@ pub fn run(arguments: &[String], volume: u32, own_folder: bool) {
     let (Ok(start), Ok(stop)) = (start.parse(), stop.parse()) else { return };
     let game_vol: u32 = rest.first().and_then(|s| s.parse().ok()).unwrap_or(100).min(200);
     let mic_vol: u32 = rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(100).min(200);
+    let replace = rest.get(2).is_some_and(|s| s == "replace");
     let clip = Path::new(clip);
     let playing = game::current().is_some();
     unsafe {
@@ -1018,10 +1245,10 @@ pub fn run(arguments: &[String], volume: u32, own_folder: bool) {
     if playing || std::fs::metadata(clip).is_ok_and(|m| m.len() > 500_000_000) {
         toast::show(if playing { "Trimming your clip|Slower while you play" } else { "Trimming your clip" }, Look::On, None);
     }
-    let made = cut(clip, start, stop, own_folder, game_vol, mic_vol);
+    let made = cut(clip, start, stop, own_folder, game_vol, mic_vol, replace);
     let _ = unsafe { SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_END) };
     let (text, look, notes) = match &made {
-        Ok(_) => ("Trimmed clip saved", Look::On, sound::SAVED),
+        Ok(_) => (if replace { "Clip replaced" } else { "Trimmed clip saved" }, Look::On, sound::SAVED),
         Err(e) => {
             crate::log(&format!("Trim: {e}"));
             ("Could not save the clip", Look::Problem, sound::PROBLEM)
@@ -1038,25 +1265,94 @@ pub fn run(arguments: &[String], volume: u32, own_folder: bool) {
     let _ = toast.join();
 }
 
-fn cut(clip: &Path, start: i64, stop: i64, own_folder: bool, game_vol: u32, mic_vol: u32) -> std::result::Result<PathBuf, String> {
-    let to = new_name(clip, own_folder);
+/// Exports a trimmed and optionally audio-remixed clip directly to `to` (used for Discord copies of edited clips).
+pub fn export_to(clip: &Path, to: &Path, start: i64, stop: i64, game_vol: u32, mic_vol: u32) -> std::result::Result<(), String> {
+    unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| e.message().to_string())? };
+    let result = if game_vol == 100 && mic_vol == 100 {
+        cut_file(clip, to, start, stop, None).map(|_| ())
+    } else {
+        export_remixed(clip, to, start, stop, game_vol, mic_vol)
+    };
+    let _ = unsafe { MFShutdown() };
+    result
+}
+
+/// Safely replaces `target` with `replacement`, retrying briefly if Windows still holds a preview handle.
+fn replace_file(target: &Path, replacement: &Path) -> std::result::Result<(), String> {
+    let mut backup = target.as_os_str().to_owned();
+    backup.push(".bak");
+    let backup = PathBuf::from(backup);
+    let mut moved = Err(std::io::Error::other(""));
+    for _ in 0..15 {
+        moved = std::fs::rename(target, &backup);
+        if moved.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    moved.map_err(|_| "Could not replace the original clip. Close it in other apps first.".to_string())?;
+    if let Err(e) = std::fs::rename(replacement, target) {
+        let _ = std::fs::rename(&backup, target);
+        return Err(e.to_string());
+    }
+    let _ = std::fs::remove_file(&backup);
+    Ok(())
+}
+
+fn cut(clip: &Path, start: i64, stop: i64, own_folder: bool, game_vol: u32, mic_vol: u32, replace: bool) -> std::result::Result<PathBuf, String> {
+    let to = if replace {
+        let mut temp = clip.as_os_str().to_owned();
+        temp.push(".replace.mp4");
+        PathBuf::from(temp)
+    } else {
+        new_name(clip, own_folder)
+    };
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| e.message().to_string())? };
     let result = if game_vol == 100 && mic_vol == 100 {
-        cut_file(clip, &to, start, stop, None).map(|from| {
+        cut_file(clip, &to, start, stop, None).and_then(|from| {
+            let mut part_temps = Vec::new();
             for (old, new) in mp4::part_names(clip).iter().zip(mp4::part_names(&to)).filter(|(old, _)| old.exists()) {
                 // The clip itself matters more.
                 if let Err(e) = cut_file(old, &new, start, stop, Some(from)) {
                     crate::log(&format!("Trim: sound file: {e}"));
+                } else if replace {
+                    part_temps.push((old.clone(), new));
                 }
             }
-            to
+            if replace {
+                replace_file(clip, &to)?;
+                for (old, new) in part_temps {
+                    if let Err(e) = replace_file(&old, &new) {
+                        let _ = std::fs::remove_file(&new);
+                        crate::log(&format!("Trim: replace sound file: {e}"));
+                    }
+                }
+                let _ = std::fs::remove_file(crate::small::copy_name(clip));
+                Ok(clip.to_path_buf())
+            } else {
+                Ok(to.clone())
+            }
         })
     } else {
-        export_remixed(clip, &to, start, stop, game_vol, mic_vol).map(|()| to)
+        export_remixed(clip, &to, start, stop, game_vol, mic_vol).and_then(|()| {
+            if replace {
+                replace_file(clip, &to)?;
+                let _ = std::fs::remove_file(crate::small::copy_name(clip));
+                for part in mp4::part_names(clip) {
+                    let _ = std::fs::remove_file(part);
+                }
+                Ok(clip.to_path_buf())
+            } else {
+                Ok(to.clone())
+            }
+        })
     };
+    if result.is_err() && replace {
+        let _ = std::fs::remove_file(&to);
+    }
     let _ = unsafe { MFShutdown() };
     result
 }
@@ -1367,11 +1663,26 @@ mod tests {
     fn questions_are_read() {
         assert_eq!(Ask::read("start 5"), Some(Ask::Look(End::Start, 5)));
         assert_eq!(Ask::read("seek 42"), Some(Ask::Seek(42)));
-        assert_eq!(Ask::read("vol 50"), Some(Ask::Volume(50)));
+        assert_eq!(Ask::read("vol 50"), Some(Ask::Volume(50, 100)));
+        assert_eq!(Ask::read("vol 150 40"), Some(Ask::Volume(150, 40)));
         assert_eq!(Ask::read("play 5 90"), Some(Ask::Play(5, 90)));
         assert_eq!(Ask::read("pause"), Some(Ask::Pause));
         assert_eq!(fit((1440, 1080), (1600, 900)), (1200, 900));
         assert!(["", "play 5", "stop x", "jump 3"].iter().all(|l| Ask::read(l).is_none()));
+    }
+
+    #[test]
+    fn replace_file_swaps_safely() {
+        let folder = std::env::temp_dir().join(format!("crust-replace-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let target = folder.join("clip.mp4");
+        let fresh = folder.join("clip.mp4.replace.mp4");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::write(&fresh, b"new-trimmed").unwrap();
+        replace_file(&target, &fresh).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new-trimmed");
+        assert!(!fresh.exists());
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
@@ -1423,7 +1734,7 @@ mod tests {
         let seconds = |name: &str| (std::env::var(name).unwrap().parse::<f64>().unwrap() * SECOND as f64) as i64;
         let clip = PathBuf::from(std::env::var("CRUST_CLIP").unwrap());
         let began = std::time::Instant::now();
-        println!("made {:?} in {:?}", cut(&clip, seconds("CRUST_START"), seconds("CRUST_STOP"), false, 100, 100).unwrap(), began.elapsed());
+        println!("made {:?} in {:?}", cut(&clip, seconds("CRUST_START"), seconds("CRUST_STOP"), false, 100, 100, false).unwrap(), began.elapsed());
     }
 
     #[test]

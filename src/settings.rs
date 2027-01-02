@@ -215,6 +215,8 @@ enum Item {
     TrimReveal,
     /// Inline clip rename button.
     TrimRename,
+    /// Toggle to replace the original clip instead of saving a copy.
+    TrimReplace,
     /// Transport controls.
     TrimBack5,
     TrimToggle,
@@ -383,7 +385,7 @@ impl Layout {
 
     fn area(self, item: Item) -> [i32; 4] {
         let (dx, dy) = (self.width - WIDTH, self.height - HEIGHT);
-        if let TrimPlay | TrimPrev | TrimNext | TrimReveal | TrimRename | TrimBack5 | TrimToggle | TrimFwd5 | TrimSeek | TrimGameMute | TrimGameVol | TrimMicMute | TrimMicVol | TrimDiscord | TrimStart | TrimStop | TrimSave | TrimBack = item {
+        if let TrimPlay | TrimPrev | TrimNext | TrimReveal | TrimRename | TrimReplace | TrimBack5 | TrimToggle | TrimFwd5 | TrimSeek | TrimGameMute | TrimGameVol | TrimMicMute | TrimMicVol | TrimDiscord | TrimStart | TrimStop | TrimSave | TrimBack = item {
             let (r, t) = (self.right(), self.trim_box()[3]);
             let cx = ((LEFT + r) / 2).clamp(LEFT + 168, r - 172);
             let (tl, tr) = self.cut_bounds();
@@ -402,10 +404,11 @@ impl Layout {
                 TrimGameVol => [LEFT + 64, t + 106, LEFT + 114, t + 126],
                 TrimMicMute => [LEFT + 8, t + 134, LEFT + 26, t + 154],
                 TrimMicVol => [LEFT + 64, t + 134, LEFT + 114, t + 154],
-                TrimRename => [LEFT, t + 172, LEFT + 76, t + 204],
-                TrimBack => [r - 262, t + 172, r - 202, t + 204],
-                TrimDiscord => [r - 194, t + 172, r - 108, t + 204],
-                _ => [r - 100, t + 172, r, t + 204],
+                TrimRename => [LEFT, t + 172, LEFT + 64, t + 204],
+                TrimReplace => [LEFT + 70, t + 172, LEFT + 136, t + 204],
+                TrimBack => [r - 216, t + 172, r - 168, t + 204],
+                TrimDiscord => [r - 162, t + 172, r - 88, t + 204],
+                _ => [r - 82, t + 172, r, t + 204],
             };
         }
         if let Select | SelectAll | SelectStop | DeleteSelected = item {
@@ -1353,6 +1356,7 @@ pub fn open(
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         // Fails harmlessly when it is already registered.
         RegisterClassW(&WNDCLASSW {
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(on_message),
             hInstance: instance,
             hIcon: LoadIconW(Some(instance), windows::core::PCWSTR(1 as _))?,
@@ -1942,11 +1946,17 @@ impl Painter<'_> {
             self.round([x - 4, b + 47, x + 4, b + 54], 2, WHITE, true);
         }
 
-        // Bottom action row (y = b + 172 .. b + 204): [Rename] ... [Back] [Discord] [Save clip].
+        // Bottom action row (y = b + 172 .. b + 204): [Rename] [Replace] ... [Back] [Discord] [Save clip].
         let rename = self.at.area(TrimRename);
         self.round(rename, 6, if self.hover(TrimRename) { TRACK } else { GROUP }, true);
         self.round(rename, 6, LINE, false);
         self.text("Rename", rename, SMALL, if self.hover(TrimRename) { WHITE } else { TEXT }, CENTER);
+
+        let repl = self.at.area(TrimReplace);
+        let repl_bg = if trimmer.replace { 0x4A2224 } else if self.hover(TrimReplace) { TRACK } else { GROUP };
+        self.round(repl, 6, repl_bg, true);
+        self.round(repl, 6, if trimmer.replace { ERROR } else { LINE }, false);
+        self.text("Replace", repl, SMALL, if trimmer.replace { ERROR } else if self.hover(TrimReplace) { WHITE } else { DIM }, CENTER);
 
         self.text("Back", self.at.area(TrimBack), PLAIN, if self.hover(TrimBack) { DIM } else { WHITE }, CENTER);
         let disc = self.at.area(TrimDiscord);
@@ -1954,6 +1964,7 @@ impl Painter<'_> {
         self.text("Discord", disc, PLAIN, if self.hover(TrimDiscord) { WHITE } else { TEXT }, CENTER);
 
         let save = self.at.area(TrimSave);
+        let save_label = if trimmer.replace { "Replace" } else { "Save clip" };
         let can_save = usable
             && (view.start > 0
                 || view.stop < view.length
@@ -1961,10 +1972,10 @@ impl Painter<'_> {
                 || (view.tracks >= 2 && trimmer.effective_mic_volume() != 100));
         if can_save {
             self.soft(save, 7, if self.hover(TrimSave) { BRIGHT } else { SOFT });
-            self.text("Save clip", save, PLAIN, WHITE, CENTER);
+            self.text(save_label, save, PLAIN, WHITE, CENTER);
         } else {
             self.round(save, 7, SELECTED, true);
-            self.text("Save clip", save, PLAIN, DIM, CENTER);
+            self.text(save_label, save, PLAIN, DIM, CENTER);
         }
     }
 
@@ -2554,7 +2565,7 @@ impl Form {
             // Put TrimSeek before TrimStart/TrimStop so dragging the handles always takes priority.
             let mut trim_items = vec![
                 TrimPrev, TrimNext, TrimReveal, TrimPlay, TrimBack5, TrimToggle, TrimFwd5,
-                TrimSeek, TrimStart, TrimStop, TrimGameMute, TrimGameVol, TrimRename, TrimBack, TrimDiscord, TrimSave,
+                TrimSeek, TrimStart, TrimStop, TrimGameMute, TrimGameVol, TrimRename, TrimReplace, TrimBack, TrimDiscord, TrimSave,
             ];
             if two {
                 trim_items.extend([TrimMicMute, TrimMicVol]);
@@ -3098,11 +3109,46 @@ impl Form {
             if item == TrimGameVol {
                 t.game_volume = vol;
                 t.game_muted = false;
-                t.sync_preview_volume();
             } else {
                 t.mic_volume = vol;
                 t.mic_muted = false;
             }
+            t.sync_preview_volume();
+        }
+    }
+
+    /// Double-clicking a volume slider resets it to 100%; other controls still treat it as a normal click.
+    fn double_click(&self, point: (i32, i32)) {
+        match self.hit(point).map(|h| h.0) {
+            Some(TrimGameVol) => {
+                if let Some(t) = &mut *self.trim.borrow_mut() {
+                    t.game_volume = 100;
+                    t.game_muted = false;
+                    t.sync_preview_volume();
+                }
+                self.redraw();
+            }
+            Some(TrimMicVol) => {
+                if let Some(t) = &mut *self.trim.borrow_mut() {
+                    t.mic_volume = 100;
+                    t.mic_muted = false;
+                    t.sync_preview_volume();
+                }
+                self.redraw();
+            }
+            Some(item @ (MicVolume | PcVolume | DiscordVolume | OwnVolume)) => {
+                let mut draft = self.draft.borrow_mut();
+                match item {
+                    MicVolume if draft.config.mic => draft.config.mic_volume = 100,
+                    PcVolume if draft.config.pc_sound => draft.config.pc_volume = 100,
+                    DiscordVolume if draft.config.discord_heard() => draft.config.discord_volume = 100,
+                    OwnVolume => draft.config.own_volume = 100,
+                    _ => {}
+                }
+                drop(draft);
+                self.redraw();
+            }
+            _ => self.mouse_down(point),
         }
     }
 
@@ -3269,6 +3315,11 @@ impl Form {
                     self.renaming.replace(Some(stem));
                 }
             }
+            TrimReplace => {
+                if let Some(t) = &mut *self.trim.borrow_mut() {
+                    t.replace = !t.replace;
+                }
+            }
             TrimBack5 => {
                 if let Some(t) = &mut *self.trim.borrow_mut() {
                     t.jump(-5 * SECOND);
@@ -3288,14 +3339,16 @@ impl Form {
             TrimMicMute => {
                 if let Some(t) = &mut *self.trim.borrow_mut() {
                     t.mic_muted = !t.mic_muted;
+                    t.sync_preview_volume();
                 }
             }
             TrimDiscord => {
-                let clip = self.trim.borrow().as_ref().map(|t| t.clip.display().to_string());
-                if let Some(clip) = clip
-                    && let Err(e) = crate::start_again(&["small", &clip])
-                {
-                    *self.error.borrow_mut() = e;
+                let args = self.trim.borrow().as_ref().map(Trimmer::discord_args);
+                if let Some(args) = args {
+                    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                    if let Err(e) = crate::start_again(&refs) {
+                        *self.error.borrow_mut() = e;
+                    }
                 }
             }
             TrimBack => self.stop_trimming(),
@@ -3491,6 +3544,26 @@ impl Form {
             (VK_RIGHT, Some(TrimStop)) => self.move_end(TrimStop, |v| v.stop + SECOND / 10),
             (VK_LEFT, _) if self.trim.borrow().is_some() => return self.press(TrimBack5),
             (VK_RIGHT, _) if self.trim.borrow().is_some() => return self.press(TrimFwd5),
+            (VK_I, _) if self.trim.borrow().is_some() => {
+                if let Some(t) = &mut *self.trim.borrow_mut() {
+                    let time = {
+                        let v = t.view.lock().unwrap();
+                        v.at.unwrap_or(v.start)
+                    };
+                    t.go(End::Start, time);
+                    t.let_go();
+                }
+            }
+            (VK_O, _) if self.trim.borrow().is_some() => {
+                if let Some(t) = &mut *self.trim.borrow_mut() {
+                    let time = {
+                        let v = t.view.lock().unwrap();
+                        v.at.unwrap_or(v.stop)
+                    };
+                    t.go(End::Stop, time);
+                }
+            }
+            (VK_M, _) if self.trim.borrow().is_some() => return self.press(TrimGameMute),
             (VK_SPACE, None | Some(TrimPlay | TrimToggle | TrimSeek | TrimStart | TrimStop)) if self.trim.borrow().is_some() => return self.press(TrimPlay),
             (VK_RETURN, Some(TrimPlay | TrimToggle)) => return self.press(TrimPlay),
             (VK_TAB, focus) => {
@@ -3516,7 +3589,7 @@ impl Form {
             (VK_LEFT | VK_RIGHT, Some(item @ (Length | Quality | Source | Monitor | Resolution | Rate | Bitrate | MicVolume | PcVolume | DiscordVolume | OwnVolume | MicDevice | PcDevice | Storage | DiscordFormat | Gpu | PcSound | MicFile | MicNoise))) => {
                 self.draft.borrow_mut().step(item, vk == VK_RIGHT)
             }
-            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Quality | Resolution | Storage | DiscordFormat | Gpu | PcSound | Rate | Source | Monitor | MicDevice | PcDevice | Stretch | Hevc | Mouse | Mic | MicFile | MicNoise | DesktopFolder | TrimmedFolder | Startup | Auto | Status | Boost | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | Browse | Recorders | Update | Report | Log | Discord | Donate | Play(_) | Trim(_) | TrimPrev | TrimNext | TrimReveal | TrimRename | TrimBack5 | TrimToggle | TrimFwd5 | TrimGameMute | TrimMicMute | TrimDiscord | TrimSave | TrimBack | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Select | SelectAll | SelectStop | DeleteSelected | Folder | Games | Cancel | Minimize | Maximize | Close | Save))) => {
+            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Quality | Resolution | Storage | DiscordFormat | Gpu | PcSound | Rate | Source | Monitor | MicDevice | PcDevice | Stretch | Hevc | Mouse | Mic | MicFile | MicNoise | DesktopFolder | TrimmedFolder | Startup | Auto | Status | Boost | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | Browse | Recorders | Update | Report | Log | Discord | Donate | Play(_) | Trim(_) | TrimPrev | TrimNext | TrimReveal | TrimRename | TrimReplace | TrimBack5 | TrimToggle | TrimFwd5 | TrimGameMute | TrimMicMute | TrimDiscord | TrimSave | TrimBack | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Select | SelectAll | SelectStop | DeleteSelected | Folder | Games | Cancel | Minimize | Maximize | Close | Save))) => {
                 return self.press(item);
             }
             (VK_RETURN, _) if self.trim.borrow().is_none() => return self.save(),
@@ -3709,7 +3782,8 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
         }
         WM_PLAYS => f.redraw_played(),
         WM_ERASEBKGND => return LRESULT(1),
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => f.mouse_down(f.point(lparam)),
+        WM_LBUTTONDOWN => f.mouse_down(f.point(lparam)),
+        WM_LBUTTONDBLCLK => f.double_click(f.point(lparam)),
         WM_MOUSEMOVE => f.mouse_move(f.point(lparam)),
         WM_MOUSELEAVE => {
             f.hover.set(None);
@@ -4179,7 +4253,7 @@ mod tests {
                 assert!(trimming.trim_box()[3] > 200 && areas[3][3] <= at.bottom());
                 let editor = [
                     TrimPrev, TrimNext, TrimReveal, TrimPlay, TrimBack5, TrimToggle, TrimFwd5,
-                    TrimGameMute, TrimGameVol, TrimMicMute, TrimMicVol, TrimRename, TrimBack, TrimDiscord, TrimSave,
+                    TrimGameMute, TrimGameVol, TrimMicMute, TrimMicVol, TrimRename, TrimReplace, TrimBack, TrimDiscord, TrimSave,
                 ]
                 .map(|i| (i, trimming.area(i)));
                 for (n, (a, [l, t, r, b])) in editor.iter().enumerate() {
